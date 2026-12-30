@@ -1,0 +1,32 @@
+name: Walk
+description: Starts the program ./veduta like a new user, makes a world, and plays through the window
+
+inputs:
+  name:
+    description: The name of the system, such as linux-x86_64
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The program keeps its models in this folder. They are fetched from their authors and never published by us.
+    - uses: actions/cache@v6
+      with:
+        path: model
+        key: models-198fd6ed-3152477c-d3062732-${{ runner.os }}-${{ runner.arch }}
+    - name: Make a world, as on the first start
+      shell: bash
+      run: |
+        ./veduta "a cottage in a snowy forest, oil painting" 2>&1 | tr '\r' '\n' | grep -v '%$' | tee log.txt
+        test -s world.html
+        if command -v sha256sum >/dev/null; then sum=$(sha256sum < world.html); else sum=$(shasum -a 256 < world.html); fi
+        mkdir -p print
+        echo "${sum%% *} ${{ inputs.name }}" | tee "print/${{ inputs.name }}.txt"
+        tail -n 1 log.txt >> "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: print-${{ inputs.name }}
+        path: print
+    - name: Play through the window
+      shell: bash
+      run: bash .github/window.sh world.html

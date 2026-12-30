@@ -1,0 +1,170 @@
+name: Tests
+
+# Builds Veduta for every system it supports, and lets each of them make a world and play through the window.
+# All of them have to make the same one, bit for bit. A tag such as v0.1.0 also publishes a release.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["docs/**", "assets/**", "README.md"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  VEDUTA_HOME: ${{ github.workspace }}/model
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  systems:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { name: linux-x86_64-avx512, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, cpu: cascadelake }
+          - { name: linux-x86_64-compatible, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, cpu: generic, lto: "off" }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: linux-arm64-compatible, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, cpu: generic, lto: "off" }
+          - { name: macos-arm64, os: macos-15, target: aarch64-apple-darwin }
+          - { name: windows-x86_64, os: windows-2025, target: x86_64-pc-windows-msvc }
+          - { name: windows-x86_64-avx512, os: windows-2025, target: x86_64-pc-windows-msvc, cpu: cascadelake }
+          - { name: windows-x86_64-compatible, os: windows-2025, target: x86_64-pc-windows-msvc, cpu: generic, lto: "off" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/blood
+        id: blood
+      - name: Build for certain processors
+        if: matrix.cpu
+        run: echo "BLOOD_CPU=${{ matrix.cpu }}" >> "$GITHUB_ENV"
+      # A release needs every program tried out: start the failed jobs again, and they get another computer.
+      - name: Can this computer run it?
+        id: computer
+        run: |
+          able=yes
+          if [ "$BLOOD_CPU" = cascadelake ]; then able=${{ steps.blood.outputs.avx512 }}; fi
+          echo "able=$able" >> "$GITHUB_OUTPUT"
+          if [ $able = no ]; then
+            echo "Only built, not tried: this computer has no AVX-512." | tee -a "$GITHUB_STEP_SUMMARY"
+            case "$GITHUB_REF" in refs/tags/*) exit 1 ;; esac
+          fi
+      - run: blood check
+      - run: blood lint
+      - run: blood test --release
+        if: steps.computer.outputs.able == 'yes'
+      - name: Build
+        run: |
+          program=veduta; if [ "$RUNNER_OS" = Windows ]; then program=veduta.exe; fi
+          # Optimized across the whole program, or else the compiler may keep a call around the instruction that
+          # multiplies bytes. Without such an instruction, "off" is faster.
+          blood build app.main --lto ${{ matrix.lto || 'thin' }} --target ${{ matrix.target }} -o "$program"
+          mkdir -p out
+          if [ "$RUNNER_OS" = Windows ]; then
+            powershell -Command "Compress-Archive $program, LICENSE out/veduta-${{ matrix.name }}.zip"
+          else
+            tar -czf out/veduta-${{ matrix.name }}.tar.gz veduta LICENSE
+          fi
+      - name: Build for Macs with an Intel processor
+        if: matrix.name == 'macos-arm64'
+        run: |
+          mkdir intel
+          blood build app.main --lto thin --target x86_64-apple-darwin -o intel/veduta
+          cp LICENSE intel/
+          tar -czf out/veduta-macos-x86_64.tar.gz -C intel veduta LICENSE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: veduta-${{ matrix.name }}
+          path: out/*
+      - uses: ./.github/actions/walk
+        if: steps.computer.outputs.able == 'yes'
+        with:
+          name: ${{ matrix.name }}
+
+  intel-mac:
+    name: macos-x86_64
+    needs: systems
+    if: ${{ !cancelled() }}
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: veduta-macos-arm64
+      - run: tar -xzf veduta-macos-x86_64.tar.gz
+      - uses: ./.github/actions/walk
+        with:
+          name: macos-x86_64
+
+  same:
+    name: The same world everywhere
+    needs: [systems, intel-mac]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: prints
+          pattern: print-*
+          merge-multiple: true
+      - run: |
+          cat prints/*.txt | sort | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$(cut -d ' ' -f 1 prints/*.txt | sort -u | wc -l)" = 1
+
+  release:
+    name: Publish the release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [systems, intel-mac, same]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          pattern: veduta-*
+          merge-multiple: true
+      - name: Compare the version and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar -xzf files/veduta-linux-x86_64.tar.gz veduta
+          test "v$(./veduta --version)" = "$GITHUB_REF_NAME"
+          cd files
+          sha256sum veduta-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Veduta ${GITHUB_REF_NAME#v}" \
+            --notes-file ../docs/releases/"$GITHUB_REF_NAME".md veduta-* SHA256SUMS
+
+  install:
+    name: Install it like everybody else (${{ matrix.os }})
+    needs: release
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04, ubuntu-24.04-arm, macos-15, macos-26, macos-15-intel, windows-2025]
+    steps:
+      - name: Linux and macOS
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/install.sh" | sh
+          test "v$(~/.local/bin/veduta --version)" = "$GITHUB_REF_NAME"
+      - name: Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          irm "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_REF_NAME/install.ps1" | iex
+          if ("v$(veduta --version)" -ne $env:GITHUB_REF_NAME) { throw 'The program does not start.' }

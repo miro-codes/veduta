@@ -1,0 +1,52 @@
+name: Set up Blood
+description: >-
+  Installs one exact version of the Blood compiler. Another version could round a sum differently, and then the
+  places would no longer be the same.
+
+outputs:
+  avx512:
+    description: Whether this computer can run the programs with avx512 in their name, yes or no
+    value: ${{ steps.processor.outputs.avx512 }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blood 0.0.26
+      shell: bash
+      run: |
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64)   file=blood-0.0.26-linux-x86_64.tar.gz  sum=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
+          Linux-ARM64) file=blood-0.0.26-linux-arm64.tar.gz   sum=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+          macOS-ARM64) file=blood-0.0.26-macos-arm64.tar.gz   sum=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
+          Windows-X64) file=blood-0.0.26-windows-x86_64.zip   sum=99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb ;;
+          *) echo "There is no Blood for $RUNNER_OS on $RUNNER_ARCH"; exit 1 ;;
+        esac
+        mkdir -p "$RUNNER_TEMP/blood" && cd "$RUNNER_TEMP/blood"
+        curl -fsSL --retry 5 -O "https://github.com/anomalyco/blood/releases/download/v0.0.26/$file"
+        if command -v sha256sum >/dev/null; then echo "$sum  $file" | sha256sum -c -; else echo "$sum  $file" | shasum -a 256 -c -; fi
+        # The tar that comes with Windows unpacks zip files, too.
+        case "$file" in *.zip) /c/Windows/System32/tar.exe -xf "$file" ;; *) tar -xzf "$file" ;; esac
+        program=$(find . -type f \( -name blood -o -name blood.exe \) | head -1)
+        folder=$(cd "$(dirname "$program")" && pwd)
+        if [ "$RUNNER_OS" = Windows ]; then folder=$(cygpath -w "$folder"); fi
+        echo "$folder" >> "$GITHUB_PATH"
+
+    - name: Install the linker and a small C library
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld musl-dev >/dev/null
+
+    - shell: bash
+      run: blood --version && clang --version | head -1
+
+    # GitHub gives every job another computer.
+    - name: Look at the processor
+      id: processor
+      shell: bash
+      run: |
+        avx512=no
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64)   lscpu | grep -E 'Model name|^CPU\(s\)'; if grep -qw avx512_vnni /proc/cpuinfo; then avx512=yes; fi ;;
+          Windows-X64) if python -c "import ctypes, sys; sys.exit(not ctypes.windll.kernel32.IsProcessorFeaturePresent(41))"; then avx512=yes; fi ;;
+        esac
+        echo "avx512=$avx512" | tee -a "$GITHUB_OUTPUT"

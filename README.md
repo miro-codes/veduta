@@ -16,6 +16,54 @@ card. Written in [Blood](https://blood-lang.org).
 in it is, paints what is hidden behind the things in front, and puts it all into a single HTML file. Open it in a
 browser and walk in. It also works with a photo of your own.
 
+## Install it
+
+**Linux or Mac.** Open a terminal, paste this line and press Enter:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/miro-codes/veduta/main/install.sh | sh
+```
+
+**Windows 10 or 11.** Open PowerShell, paste this line and press Enter:
+
+```powershell
+irm https://raw.githubusercontent.com/miro-codes/veduta/main/install.ps1 | iex
+```
+
+You would rather not paste lines into a terminal? Take the file for your computer from the
+[releases](https://github.com/miro-codes/veduta/releases/latest), unpack it and start `veduta`. macOS and Windows then
+warn you, because they do not know the program yet. With the lines above, they do not.
+
+**The first start takes a few minutes.** Veduta then fetches its three models from the pages of their authors (1.9 GB),
+checks every file, and shrinks them to 0.6 GB. This happens once. If it gets interrupted, just start again, and it
+carries on where it stopped. From then on it needs no internet, and nothing you type leaves your computer. If you have
+[Sanguine](https://github.com/miro-codes/sanguine) already, only 129 MB are missing.
+
+<details>
+<summary><b>What does my computer need?</b></summary>
+
+- 64-bit Linux (Intel, AMD or ARM), macOS 15 or newer (Apple or Intel), or Windows 10 or 11 (Intel or AMD)
+- 2.5 GB of free disk space for the first start, 0.6 GB afterwards
+- 1.5 GB of free memory, and a browser
+- No graphics card
+
+</details>
+
+<details>
+<summary><b>How do I get rid of it again?</b></summary>
+
+Delete the program and the models. That is all there is.
+
+| | Program | Models |
+|---|---|---|
+| Linux | `~/.local/bin/veduta` | `~/.cache/veduta` |
+| macOS | `~/.local/bin/veduta` | `~/Library/Caches/veduta` |
+| Windows | `%LOCALAPPDATA%\Programs\Veduta` | `%LOCALAPPDATA%\veduta` |
+
+To keep the models in another folder, set `VEDUTA_HOME` or use `--models`.
+
+</details>
+
 ## Use it
 
 | You want | You type |
@@ -26,14 +74,6 @@ browser and walk in. It also works with a photo of your own.
 | to walk into a photo | `veduta --picture holiday.jpg --out holiday.html` |
 | only to fetch the models | `veduta --fetch` |
 | everything else | `veduta --help` |
-
-**The first start takes a few minutes.** Veduta then fetches its three models from the pages of their authors (1.9 GB),
-checks every file, and shrinks them to 0.6 GB. This happens once. If it gets interrupted, just start again, and it
-carries on where it stopped. From then on it needs no internet, and nothing you type leaves your computer. If you have
-[Sanguine](https://github.com/miro-codes/sanguine) already, only 129 MB are missing.
-
-The models stay in `~/.cache/veduta` (macOS: `~/Library/Caches/veduta`, Windows: `%LOCALAPPDATA%\veduta`). Set
-`VEDUTA_HOME` or use `--models` for another folder. To get rid of them, delete it.
 
 **W A S D** or the arrow keys walk, **Q** and **E** go down and up, and dragging looks around.
 
@@ -47,8 +87,12 @@ Measured on a rented server with 4 cores of an AMD EPYC, without a graphics card
 | you can walk around | about 13 s |
 | everything hidden is painted, too | 22 to 30 s |
 
-Without the window, a whole place took 15 to 21 s. The same sentence and seed gave the same file every time, down to
-the last bit.
+Without the window, a whole place took 15 to 21 s there. On the computers that GitHub lends out for tests, with Linux,
+macOS and Windows, it took 9 to 11 s, and up to 18 s with the versions for older processors.
+
+**The same sentence and seed give the same place everywhere**, down to the last bit. The
+[tests](https://github.com/miro-codes/veduta/actions/workflows/ci.yml) make one on Linux, macOS and Windows, on Intel, AMD,
+ARM and Apple processors, for every change of the program. A single different bit stops them.
 
 ## Picture models
 
@@ -78,13 +122,14 @@ you rely on it: the page of SANA-Sprint, for example, says Apache 2.0 and also "
 - **Get everything right at the edges.** What was never in the picture is made up, and sometimes it is nonsense.
 - **Understand other languages.** Sentences have to be in English.
 
-## Build it
+## Build it yourself
 
-You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), and the program `curl` for the first
-start. Veduta has only been tried on Linux with an AMD processor so far.
+You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and Clang 16 or newer, on Linux with LLD.
 
 ```bash
-blood build app.main -o veduta
+git clone https://github.com/miro-codes/veduta
+cd veduta
+blood build app.main --lto thin -o veduta
 blood test --release
 ```
 
