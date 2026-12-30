@@ -1,0 +1,144 @@
+namespace veduta
+
+// MI-GAN: paints what a hole in a picture could have looked like. On the way down it takes the picture
+// in at eight sizes, on the way up it paints from coarse to fine and looks at each of them again.
+
+/// The painter works on squares of this size.
+const SQUARE: u64 = 512
+
+pub struct Painter { parts: sanguine.Weights }
+
+pub fn Painter.open(file: [u8]) -> Painter from { file } fails { sanguine.Problem } {
+    let parts = sanguine.Weights.open(file)?
+    let _ = parts.raw("synthesis.b4.torgb.weight")?
+    Painter { parts }
+}
+
+priv fn channels(size: u64) -> u64 { std.num.min(512, 32768 / size) }
+
+@derive(Copy)
+priv struct Size { half: bool = false, twice: bool = false }
+
+/// Each channel looks around for itself, then all of them are mixed.
+priv fn mix(w: sanguine.Weights, name: str, x: sanguine.Tensor, to: u64, size: Size = Size {}) -> sanguine.Tensor needs { std.tasks.Tasks, sanguine.Memory } fails { sanguine.Problem } {
+    let a = each(x, w.layer("$name.conv1", x.c * 9, x.c)?)
+    if size.half { a = halve(a) }
+    let out = sanguine.linear(a, w.layer("$name.conv2", x.c * to, to)?, to)
+    if size.twice { out = double(out) }
+    if name.starts_with("synthesis") && out.h > 4 {
+        // A fixed pattern of noise gives the paint some grain.
+        let grain = w.raw("$name.noise")?
+        let across = out.w
+        std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), to * across) { y, mut part =>
+            let row = Vec.with_capacity<f32>(across)
+            for i in 0..across { row.push(number(grain, y * across + i)) }
+            for c in 0..to { add_row(mut part[c * across..(c + 1) * across], row) }
+        }
+    }
+    leaky(mut out)
+    out
+}
+
+/// Fills a square of 512 x 512. `x` has four channels: what is known (0.5) or not (-0.5), then the
+/// colors from -1 to 1, with 0 where nothing is known.
+fn Painter.square(p: Painter, x: sanguine.Tensor) -> sanguine.Tensor needs { std.tasks.Tasks, sanguine.Memory } fails { sanguine.Problem } {
+    let w = p.parts
+    let h = sanguine.linear(x, w.layer("encoder.b512.fromrgb", 4 * 64, 64)?, 64)
+    leaky(mut h)
+    let seen = Vec.new<sanguine.Tensor>()
+    let size = SQUARE
+    while size >= 4 {
+        let name = "encoder.b$size"
+        let a = mix(w, "$name.conv1", h, channels(size))?
+        h = mix(w, "$name.conv2", a, channels(size / 2), half: size > 4)?
+        seen.push(move a)
+        size /= 2
+    }
+    let color = sanguine.Tensor.zeros(3, 4, 4)
+    size = 4
+    while size <= SQUARE {
+        let c = channels(size)
+        let name = "synthesis.b$size"
+        let a = mix(w, "$name.conv1", h, c, twice: size > 4)?
+        sanguine.add(mut a, seen[seen.len() - 1])
+        seen.truncate(seen.len() - 1)
+        h = mix(w, "$name.conv2", a, c)?
+        let rgb = sanguine.linear(h, w.layer("$name.torgb", c * 3, 3)?, 3)
+        if size > 4 { sanguine.add(mut rgb, double(color)) }
+        color = move rgb
+        size *= 2
+    }
+    color
+}
+
+/// Paints over every pixel of `p` where `hole` is true, so that it fits what is around. A long picture
+/// is done square by square, and each square sees what the one before has painted.
+pub fn Painter.fill(p: Painter, picture: sanguine.Picture, hole: Vec<bool>) -> sanguine.Picture needs { std.tasks.Tasks } fails { sanguine.Problem } {
+    let (w, h) = (picture.width, picture.height)
+    let side = std.num.min(w, h)
+    let rest = std.num.max(w, h) - side
+    let count = (rest * 2 + side - 1) / side + 1
+    let done = picture.clone()
+    let left = hole.clone()
+    for n in 0..count {
+        let at = if count > 1 { rest * n / (count - 1) } else { 0 }
+        let (x0, y0) = if w > h { (at, 0u64) } else { (0u64, at) }
+        // The last quarter waits for the next square, which sees more of what is around it.
+        let until = if n + 1 == count { side } else { side * 3 / 4 }
+        let any = false
+        let rgb = Vec.with_capacity<u8>(side * side * 3)
+        let open = Vec.with_capacity<bool>(side * side)
+        for y in 0..side { for x in 0..side {
+            let from = (y0 + y) * w + x0 + x
+            for c in 0..3 { rgb.push(done.rgb[from * 3 + c]) }
+            open.push(left[from])
+            if left[from] { any = true }
+        } }
+        if !any { continue }
+        let paint = p.one(sanguine.Picture { width: side, height: side, rgb: move rgb }, open)?
+        for y in 0..side { for x in 0..side {
+            let to = (y0 + y) * w + x0 + x
+            if !left[to] || (if w > h { x } else { y }) >= until { continue }
+            left[to] = false
+            for c in 0..3 { done.rgb[to * 3 + c] = std.num.clamp((paint.at(c, y, x) * 0.5 + 0.5) * 255.0, 0.0, 255.0).to_u8() }
+        } }
+    }
+    done
+}
+
+/// What the painter sees in one square picture of any size: colors from -1 to 1.
+priv fn Painter.one(p: Painter, picture: sanguine.Picture, hole: Vec<bool>) -> sanguine.Tensor needs { std.tasks.Tasks } fails { sanguine.Problem } {
+    let side = picture.width
+    let small = resize(picture, SQUARE, SQUARE)
+    let x = sanguine.Tensor.zeros(4, SQUARE, SQUARE)
+    for y in 0..SQUARE { for i in 0..SQUARE {
+        // A pixel counts as known only if everything it covers is known.
+        let covered = false
+        for sy in y * side / SQUARE..std.num.max((y + 1) * side / SQUARE, y * side / SQUARE + 1) {
+            for sx in i * side / SQUARE..std.num.max((i + 1) * side / SQUARE, i * side / SQUARE + 1) { if hole[sy * side + sx] { covered = true } }
+        }
+        x.data[y * 4 * SQUARE + i] = if covered { -0.5 } else { 0.5 }
+        if covered { continue }
+        for c in 0..3 { x.data[(y * 4 + c + 1) * SQUARE + i] = small.at(c, y, i) * 2.0 - 1.0 }
+    } }
+    let paint = p.raw(x)?
+    if side == SQUARE { paint } else { stretch(paint, side, side) }
+}
+
+/// The picture with more to its left and right: `more` pixels on either side that were never there.
+pub fn Painter.widen(p: Painter, picture: sanguine.Picture, more: u64) -> sanguine.Picture needs { std.tasks.Tasks } fails { sanguine.Problem } {
+    let w = picture.width + 2 * more
+    let rgb = Vec.with_capacity<u8>(w * picture.height * 3)
+    let hole = Vec.with_capacity<bool>(w * picture.height)
+    for y in 0..picture.height { for x in 0..w {
+        let inside = x >= more && x < more + picture.width
+        hole.push(!inside)
+        for c in 0..3 { rgb.push(if inside { picture.rgb[(y * picture.width + x - more) * 3 + c] } else { 128 }) }
+    } }
+    p.fill(sanguine.Picture { width: w, height: picture.height, rgb: move rgb }, hole)?
+}
+
+/// For checks against the published model.
+pub fn Painter.raw(p: Painter, x: sanguine.Tensor) -> sanguine.Tensor needs { std.tasks.Tasks } fails { sanguine.Problem } {
+    provide { sanguine.Memory.Shelf } { p.square(x)? }
+}

@@ -1,0 +1,232 @@
+namespace veduta
+
+// Depth Anything V2 Small: how far away is every pixel? A vision transformer looks at the picture in
+// tiles of 14 x 14 pixels, and a small decoder turns what it saw at four moments into one map.
+// Layer names are those of the published file.
+
+const WIDTH: u64 = 384
+const TILE: u64 = 14
+/// Tiles lie in rows of this many, so that threads can share them. The last row is filled up with zeros.
+const ROW: u64 = 128
+
+pub struct Depth { parts: sanguine.Weights }
+
+pub fn Depth.open(file: [u8]) -> Depth from { file } fails { sanguine.Problem } {
+    let parts = sanguine.Weights.open(file)?
+    let _ = parts.raw("backbone.embeddings.cls_token")?
+    Depth { parts }
+}
+
+/// One block of the transformer: tiles look at each other, then each thinks for itself.
+priv fn think(w: sanguine.Weights, i: u64, mut x: sanguine.Tensor, tiles: u64) needs { std.tasks.Tasks, sanguine.Memory } fails { sanguine.Problem } {
+    let name = "backbone.encoder.layer.$i"
+    let h = level(x, w.layer("$name.norm1", WIDTH, WIDTH)?)
+    let q = sanguine.linear(h, w.layer("$name.attention.attention.query", WIDTH * WIDTH, WIDTH)?, WIDTH)
+    let k = sanguine.linear(h, w.layer("$name.attention.attention.key", WIDTH * WIDTH, WIDTH)?, WIDTH)
+    let v = sanguine.linear(h, w.layer("$name.attention.attention.value", WIDTH * WIDTH, WIDTH)?, WIDTH)
+    let seen = sanguine.attention(q, k, v, heads: 6, tokens: tiles)
+    let a = sanguine.linear(seen, w.layer("$name.attention.output.dense", WIDTH * WIDTH, WIDTH)?, WIDTH)
+    add_scaled(mut x, a, w.raw("$name.layer_scale1.lambda1")?)
+    let used = [move h, move q, move k, move v, move seen, move a]
+    for t in move used { t.done() }
+    let n = level(x, w.layer("$name.norm2", WIDTH, WIDTH)?)
+    let wide = sanguine.linear(n, w.layer("$name.mlp.fc1", 4 * WIDTH * WIDTH, 4 * WIDTH)?, 4 * WIDTH)
+    gelu(mut wide)
+    let b = sanguine.linear(wide, w.layer("$name.mlp.fc2", 4 * WIDTH * WIDTH, WIDTH)?, WIDTH)
+    add_scaled(mut x, b, w.raw("$name.layer_scale2.lambda1")?)
+    let rest = [move n, move wide, move b]
+    for t in move rest { t.done() }
+}
+
+/// The learned places of the tiles, 37 x 37 of them, for a picture with `h` x `w` tiles.
+priv fn places(table: [u8], h: u64, w: u64) -> Vec<f32> {
+    let side: u64 = 37
+    let out = Vec.filled<f32>(h * w * WIDTH, 0.0)
+    let (ys, xs) = (cubic(side, h), cubic(side, w))
+    for y in 0..h { for x in 0..w { for i in 0..4 { for j in 0..4 {
+        let (fy, sy) = ys[y * 4 + i]
+        let (fx, sx) = xs[x * 4 + j]
+        let share = sy * sx
+        if share == 0.0 { continue }
+        for c in 0..WIDTH { out[(y * w + x) * WIDTH + c] += number(table, (1 + fy * side + fx) * WIDTH + c) * share }
+    } } } }
+    out
+}
+
+/// For each of `to` new places the four old ones it is mixed from, and how much of each.
+priv fn cubic(from: u64, to: u64) -> Vec<(u64, f32)> {
+    let out = Vec.new<(u64, f32)>()
+    for i in 0..to {
+        let at = (i.to_f64() + 0.5) * from.to_f64() / to.to_f64() - 0.5
+        let low = std.f64.floor(at)
+        let t = at - low
+        for j in 0..4 {
+            let d = (t - (j.to_f64() - 1.0)).abs()
+            let a: f64 = -0.75
+            let share = if d <= 1.0 { ((a + 2.0) * d - (a + 3.0)) * d * d + 1.0 } else if d < 2.0 { ((a * d - 5.0 * a) * d + 8.0 * a) * d - 4.0 * a } else { 0.0 }
+            let p = std.num.clamp(low + j.to_f64() - 1.0, 0.0, (from - 1).to_f64())
+            out.push((p.to_u64(), share.to_f32()))
+        }
+    }
+    out
+}
+
+/// The picture as tiles, each with its place, and one more tile in front that stands for the whole.
+priv fn embed(w: sanguine.Weights, x: sanguine.Tensor) -> sanguine.Tensor needs { std.tasks.Tasks, sanguine.Memory } fails { sanguine.Problem } {
+    let (h, across) = (x.h / TILE, x.w / TILE)
+    let cut = sanguine.Tensor.zeros(3 * TILE * TILE, h, across)
+    for y in 0..h { for c in 0..3 { for ky in 0..TILE {
+        let from = ((y * TILE + ky) * 3 + c) * x.w
+        for kx in 0..TILE {
+            let to = (y * cut.c + (c * TILE + ky) * TILE + kx) * across
+            for i in 0..across { cut.data[to + i] = x.data[from + i * TILE + kx] }
+        }
+    } } }
+    let seen = sanguine.linear(cut, w.layer("backbone.embeddings.patch_embeddings.projection", WIDTH * 3 * TILE * TILE, WIDTH)?, WIDTH)
+    let table = w.raw("backbone.embeddings.position_embeddings")?
+    let all = places(table, h, across)
+    let out = sanguine.Tensor.zeros(WIDTH, (h * across + ROW) / ROW, ROW)
+    let whole = w.raw("backbone.embeddings.cls_token")?
+    for c in 0..WIDTH {
+        out.data[c * ROW] = number(whole, c) + number(table, c)
+        for i in 0..h * across {
+            let to = i + 1
+            out.data[((to / ROW) * WIDTH + c) * ROW + to % ROW] = seen.at(c, i / across, i % across) + all[i * WIDTH + c]
+        }
+    }
+    out
+}
+
+/// What the transformer knows, back in the shape of the picture, without the tile for the whole.
+priv fn spread(x: sanguine.Tensor, h: u64, w: u64) -> sanguine.Tensor {
+    let out = sanguine.Tensor.zeros(x.c, h, w)
+    for y in 0..h { for c in 0..x.c { for i in 0..w {
+        let from = y * w + i + 1
+        out.data[(y * x.c + c) * w + i] = x.data[((from / ROW) * x.c + c) * ROW + from % ROW]
+    } } }
+    out
+}
+
+/// Every pixel becomes `n` x `n` pixels, each with weights of its own.
+priv fn unfold(w: sanguine.Weights, name: str, x: sanguine.Tensor, n: u64) -> sanguine.Tensor needs { std.tasks.Tasks, sanguine.Memory } fails { sanguine.Problem } {
+    let c = x.c
+    let (old, shift) = (w.raw("$name.weight")?, w.raw("$name.bias")?)
+    let weight = Vec.with_capacity<u8>(c * c * n * n * 4)
+    let bias = Vec.with_capacity<u8>(c * n * n * 4)
+    for o in 0..c { for k in 0..n * n {
+        bias.push_u32_le(number(shift, o).to_bits())
+        for i in 0..c { weight.push_u32_le(number(old, (i * c + o) * n * n + k).to_bits()) }
+    } }
+    let none = Vec.new<u8>()
+    let all = sanguine.linear(x, sanguine.Layer { weight: weight.view_of(), scale: none.view_of(), bias: bias.view_of() }, c * n * n)
+    let out = sanguine.Tensor.zeros(c, x.h * n, x.w * n)
+    for y in 0..out.h { for o in 0..c { for i in 0..out.w {
+        out.data[(y * c + o) * out.w + i] = all.at((o * n + y % n) * n + i % n, y / n, i / n)
+    } } }
+    out
+}
+
+/// One more row and column of zeros where the size is odd.
+priv fn even(x: sanguine.Tensor) -> sanguine.Tensor {
+    let out = sanguine.Tensor.zeros(x.c, x.h + x.h % 2, x.w + x.w % 2)
+    for y in 0..x.h { for c in 0..x.c { for i in 0..x.w { out.data[(y * x.c + c) * out.w + i] = x.at(c, y, i) } } }
+    out
+}
+
+/// Two convolutions with a shortcut around them.
+priv fn refine(w: sanguine.Weights, name: str, x: sanguine.Tensor) -> sanguine.Tensor needs { std.tasks.Tasks, sanguine.Memory } fails { sanguine.Problem } {
+    let c = x.c
+    let a = relu(x)
+    let b = sanguine.conv(a, w.layer("$name.convolution1", c * c * 9, c)?, c, window: 3, act: .Relu)
+    let out = sanguine.conv(b, w.layer("$name.convolution2", c * c * 9, c)?, c, window: 3, plus: x.data)
+    a.done()
+    b.done()
+    out
+}
+
+/// How near every pixel is, as large as `x`: larger numbers are nearer, 0 is as far as it gets. `x` is a
+/// picture whose sides are multiples of 14, with its colors as the model expects them.
+fn Depth.look(d: Depth, x: sanguine.Tensor) -> sanguine.Tensor needs { std.tasks.Tasks, sanguine.Memory } fails { sanguine.Problem } {
+    let w = d.parts
+    let (h, across) = (x.h / TILE, x.w / TILE)
+    let t = embed(w, x)?
+    let seen = Vec.new<sanguine.Tensor>()
+    for i in 0..12 {
+        think(w, i, mut t, h * across + 1)?
+        if i % 3 != 2 { continue }
+        let n = level(t, w.layer("backbone.layernorm", WIDTH, WIDTH)?)
+        let stage = i / 3
+        let c: u64 = 48 << stage
+        let name = "neck.reassemble_stage.layers.$stage"
+        let flat = sanguine.linear(spread(n, h, across), w.layer("$name.projection", WIDTH * c, c)?, c)
+        let sized = match stage {
+            0 => unfold(w, "$name.resize", flat, 4)?
+            1 => unfold(w, "$name.resize", flat, 2)?
+            2 => flat
+            _ => sanguine.conv(even(flat), w.layer("$name.resize", c * c * 9, c)?, c, window: 3, stride: 2)
+        }
+        seen.push(sanguine.conv(sized, w.layer("neck.convs.$stage", 64 * c * 9, 64)?, 64, window: 3))
+    }
+    let m = seen[3].clone()
+    for i in 0..4 {
+        let name = "neck.fusion_stage.layers.$i"
+        if i > 0 { sanguine.add(mut m, refine(w, "$name.residual_layer1", seen[3 - i])?) }
+        let r = refine(w, "$name.residual_layer2", m)?
+        let (nh, nw) = if i < 3 { (seen[2 - i].h, seen[2 - i].w) } else { (2 * m.h, 2 * m.w) }
+        m = sanguine.linear(stretch(r, nh, nw), w.layer("$name.projection", 64 * 64, 64)?, 64)
+    }
+    let a = sanguine.conv(m, w.layer("head.conv1", 32 * 64 * 9, 32)?, 32, window: 3)
+    let b = sanguine.conv(stretch(a, x.h, x.w), w.layer("head.conv2", 32 * 32 * 9, 32)?, 32, window: 3, act: .Relu)
+    sanguine.conv(b, w.layer("head.conv3", 32, 1)?, 1, act: .Relu)
+}
+
+/// Another size for a picture, mixed from the 4 x 4 pixels around, with every color from 0 to 1.
+fn resize(p: sanguine.Picture, h: u64, w: u64) -> sanguine.Tensor {
+    let (ys, xs) = (cubic(p.height, h), cubic(p.width, w))
+    // First every old row in the new width, then the new rows.
+    let flat = sanguine.Tensor.zeros(3, p.height, w)
+    for y in 0..p.height { for c in 0..3 { for x in 0..w {
+        let sum: f32 = 0.0
+        for j in 0..4 {
+            let (from, share) = xs[x * 4 + j]
+            sum += p.rgb[(y * p.width + from) * 3 + c].to_f32() * share
+        }
+        flat.data[(y * 3 + c) * w + x] = sum / 255.0
+    } } }
+    let out = sanguine.Tensor.zeros(3, h, w)
+    for y in 0..h { for c in 0..3 { for j in 0..4 {
+        let (from, share) = ys[y * 4 + j]
+        for x in 0..w { out.data[(y * 3 + c) * w + x] += flat.data[(from * 3 + c) * w + x] * share }
+    } } }
+    for i in 0..out.data.len() { out.data[i] = std.num.clamp(out.data[i], 0.0, 1.0) }
+    out
+}
+
+/// How near every pixel of `p` is, row by row, from 0 (as far as it gets) to 1 (the nearest).
+pub fn Depth.measure(d: Depth, p: sanguine.Picture) -> Vec<f32> needs { std.tasks.Tasks } fails { sanguine.Problem } {
+    // The model knows pictures whose shorter side has 518 pixels best.
+    let short = std.num.min(p.width, p.height)
+    let (h, w) = ((p.height * 37 + short / 2) / short * TILE, (p.width * 37 + short / 2) / short * TILE)
+    let x = resize(p, h, w)
+    let mean: [f32; 3] = [0.485, 0.456, 0.406]
+    let spread: [f32; 3] = [0.229, 0.224, 0.225]
+    for y in 0..h { for c in 0..3 { for i in 0..w {
+        let at = (y * 3 + c) * w + i
+        x.data[at] = (x.data[at] - mean[c]) / spread[c]
+    } } }
+    let near = stretch(d.raw(x)?, p.height, p.width)
+    let (low, top) = (near.data[0], near.data[0])
+    for v in near.data {
+        low = std.num.min(low, v)
+        top = std.num.max(top, v)
+    }
+    let span = std.num.max(top - low, 0.000001)
+    let out = Vec.with_capacity<f32>(near.data.len())
+    for v in near.data { out.push((v - low) / span) }
+    out
+}
+
+/// For checks against the published model: what `look` says about numbers that come from elsewhere.
+pub fn Depth.raw(d: Depth, x: sanguine.Tensor) -> sanguine.Tensor needs { std.tasks.Tasks } fails { sanguine.Problem } {
+    provide { sanguine.Memory.Shelf } { d.look(x)? }
+}

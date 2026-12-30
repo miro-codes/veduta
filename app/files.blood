@@ -1,0 +1,76 @@
+namespace app
+
+/// The whole world as one page that needs nothing else.
+fn page(w: veduta.World, name: str) -> str { app.page.PAGE.replace("/*WORLD*/null", described(w, name)) }
+
+priv fn json(text: str) -> str { std.json.encode(text).replace("<", "\\u003c") }
+
+priv fn link(png: Vec<u8>) -> str { "\"data:image/png;base64,${std.enc.base64_str(png, .Standard)}\"" }
+
+/// A world as JSON, the way the page wants it.
+fn described(w: veduta.World, name: str) -> str {
+    let sheets = Vec.new<str>()
+    for s in w.sheets {
+        let (color, shape) = s.images()
+        sheets.push("{\"color\":${link(color)},\"shape\":${link(shape)}}")
+    }
+    // Where there is nothing at all, the page shows the mean color of the farthest sheet.
+    let last = w.sheets[w.sheets.len() - 1].picture.rgb.clone()
+    let sum: [u64; 3] = [0; 3]
+    for i in 0..last.len() { sum[i % 3] += last[i].to_u64() }
+    let n = last.len() / 3
+    "{\"name\":${json(name)},\"width\":${w.width},\"height\":${w.height},\"more\":${w.more},\"ground\":[${sum[0] / n},${sum[1] / n},${sum[2] / n}],\"sheets\":[${std.text.join(sheets, ",")}]}"
+}
+
+/// Longer sides than this are made smaller: the models would not see more, and the page gets heavy.
+const LONGEST: u64 = 1024
+
+/// Any common kind of picture.
+fn opened(name: str, file: [u8]) -> sanguine.Picture fails { Trouble } {
+    let p = try { image.decode(file, image.Caps.default())? } catch { _ => fail Trouble { what: "$name is not a picture that I can read" } }
+    let long = std.num.max(p.w, p.h).to_u64()
+    if p.w < 64 || p.h < 64 || long > 4 * std.num.min(p.w, p.h).to_u64() { fail Trouble { what: "$name is too small or too narrow for a world" } }
+    if long > LONGEST {
+        let (w, h) = ((p.w.to_u64() * LONGEST + long / 2) / long, (p.h.to_u64() * LONGEST + long / 2) / long)
+        p = try { image.resample(p, w.to_u32(), h.to_u32(), .Lanczos)? } catch { _ => fail Trouble { what: "$name could not be made smaller" } }
+    }
+    let rgb = Vec.new<u8>()
+    for i in 0..p.w.to_u64() * p.h.to_u64() { for c in 0..3 { rgb.push(p.pixels[i * 4 + c]) } }
+    sanguine.Picture { width: p.w.to_u64(), height: p.h.to_u64(), rgb: move rgb }
+}
+
+/// A file name made of the words of a sentence.
+fn slug(name: str) -> str {
+    let out = ""
+    let gap = false
+    for b in std.bytes.of_str(std.text.lower(name)) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !plain {
+            gap = true
+            continue
+        }
+        if out.len() >= 60 { break }
+        if gap && !out.is_empty() { out.push("-") }
+        gap = false
+        out.push(std.text.from_utf8_lossy([b]))
+    }
+    if out.is_empty() { "world" } else { out }
+}
+
+/// A name in `folder` that no other file has yet.
+fn free_name(folder: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(folder, "$name.html")
+    let n: u64 = 2
+    while std.sys.Fs.exists(path)? {
+        path = std.path.join(folder, "$name-$n.html")
+        n += 1
+    }
+    path
+}
+
+test "file names are made of plain words" {
+    assert slug("A red fox, in the SNOW!") == "a-red-fox-in-the-snow"
+    assert slug("../../etc/passwd") == "etc-passwd"
+    assert slug("雪") == "world"
+    assert slug("") == "world"
+}

@@ -1,0 +1,8 @@
+.blood/
+/veduta
+/veduta.exe
+/world.html
+*.sanguine
+*.safetensors
+*.onnx
+*.part

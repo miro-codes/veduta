@@ -1,0 +1,135 @@
+namespace veduta
+
+// The painter is published as an ONNX file: a list of steps, and the numbers they work with. The steps are
+// written down in fill.blood already, so only the numbers are needed. This puts them into a safetensors
+// file, under the names that the original program gave them.
+
+const STRANGE: str = "this is not the painter that Veduta knows"
+
+/// One entry of a protobuf message: a plain number, or the place of some bytes.
+@derive(Copy)
+priv struct Entry { id: u64, number: u64, from: u64, to: u64 }
+
+/// A number of any length: seven bits per byte, and the eighth says that there is more.
+priv fn varint(b: [u8], mut at: u64) -> u64 fails { sanguine.Problem } {
+    let out: u64 = 0
+    let shift: u32 = 0
+    loop {
+        if at >= b.len() || shift > 56 { fail sanguine.Problem { what: STRANGE } }
+        let byte = b[at].to_u64()
+        at += 1
+        out |= (byte & 127) << shift
+        if byte < 128 { return out }
+        shift += 7
+    }
+}
+
+priv fn entries(b: [u8]) -> Vec<Entry> fails { sanguine.Problem } {
+    let out = Vec.new<Entry>()
+    let at: u64 = 0
+    while at < b.len() {
+        let tag = varint(b, mut at)?
+        let e = Entry { id: tag >> 3, number: 0, from: at, to: at }
+        let size: u64 = match tag & 7 {
+            0 => {
+                e.number = varint(b, mut at)?
+                0
+            },
+            1 => 8,
+            2 => varint(b, mut at)?,
+            5 => 4,
+            _ => { fail sanguine.Problem { what: STRANGE } },
+        }
+        if size > b.len() - at { fail sanguine.Problem { what: STRANGE } }
+        e.from = at
+        at += size
+        e.to = at
+        out.push(e)
+    }
+    out
+}
+
+priv struct Numbers { sides: Vec<u64>, from: u64, to: u64 }
+
+priv fn text(b: [u8], e: Entry) -> str { std.text.from_utf8_lossy(b[e.from..e.to]) }
+
+/// The numbers of the painter as a safetensors file, made from the published ONNX file.
+pub fn painter_file(onnx: [u8]) -> Vec<u8> fails { sanguine.Problem } {
+    let graph = onnx[0..0]
+    for e in entries(onnx)? { if e.id == 7 { graph = onnx[e.from..e.to] } }
+    let parts = entries(graph)?
+    let all: Map<str, Numbers> = Map.new()
+    for p in parts {
+        if p.id != 5 { continue }
+        let tensor = graph[p.from..p.to]
+        let n = Numbers { sides: Vec.new<u64>(), from: 0, to: 0 }
+        let name = ""
+        for e in entries(tensor)? {
+            if e.id == 1 { n.sides.push(e.number) }
+            if e.id == 8 { name = text(tensor, e) }
+            if e.id == 9 {
+                n.from = p.from + e.from
+                n.to = p.from + e.to
+            }
+        }
+        all.insert(move name, move n)
+    }
+    // What each is called here, and there. The noise has no names in the file, but it comes in order: two
+    // steps for every size from 8 up. It goes to the end.
+    let layers = Vec.new<(str, str)>()
+    let noise = Vec.new<(str, str)>()
+    for p in parts {
+        if p.id != 1 { continue }
+        let step = graph[p.from..p.to]
+        let needs = Vec.new<str>()
+        let kind = ""
+        for e in entries(step)? {
+            if e.id == 1 { needs.push(text(step, e)) }
+            if e.id == 4 { kind = text(step, e) }
+        }
+        for i in 0..needs.len() {
+            let .Some(n) = all.get_view_str(needs[i]) else { continue }
+            if kind == "Conv" && i > 0 && !needs[i].contains(".filter.") {
+                if !needs[i].starts_with("model.") { fail sanguine.Problem { what: STRANGE } }
+                layers.push((needs[i][6..].clone(), needs[i].clone()))
+            } else if kind == "Add" && n.sides.len() == 2 {
+                noise.push(("synthesis.b${8 << (noise.len() / 2)}.conv${noise.len() % 2 + 1}.noise", needs[i].clone()))
+            }
+        }
+    }
+    if noise.len() != 14 { fail sanguine.Problem { what: STRANGE } }
+    for n in move noise { layers.push(move n) }
+    let head = ""
+    let data = Vec.new<u8>()
+    for (name, there) in layers {
+        let .Some(n) = all.get_view_str(there) else { fail sanguine.Problem { what: STRANGE } }
+        let count: u64 = 4
+        for s in n.sides { count *= s }
+        if count != n.to - n.from { fail sanguine.Problem { what: STRANGE } }
+        let shape = std.text.join(["$s" for s in n.sides], ", ")
+        if !head.is_empty() { head.push(", ") }
+        head.push("\"$name\": {\"dtype\": \"F32\", \"shape\": [$shape], \"data_offsets\": [${data.len()}, ${data.len() + count}]}")
+        data.push_bytes(graph[n.from..n.to])
+    }
+    head = "{$head}"
+    while head.len() % 8 != 0 { head.push(" ") }
+    let out = Vec.with_capacity<u8>(8 + head.len() + data.len())
+    out.push_u64_le(head.len())
+    out.push_str(head)
+    out.push_bytes(data)
+    out
+}
+
+test "protobuf entries are found, and broken ones are refused" {
+    // Field 1 is the number 300, field 2 the text "hi", field 3 four bytes.
+    let good: [u8; 12] = [0x08, 0xac, 0x02, 0x12, 0x02, 'h', 'i', 0x1d, 1, 2, 3, 4]
+    let e = entries(good)?
+    assert e.len() == 3 && e[0].id == 1 && e[0].number == 300 && text(good, e[1]) == "hi" && e[2].to - e[2].from == 4
+    // Every way of cutting it off inside an entry, and a painter that is none.
+    for n in [1u64, 2, 4, 5, 6, 8, 11] {
+        let refused = try { entries(good[0..n])?.is_empty() } catch { sanguine.Problem { .. } => true }
+        assert refused
+    }
+    let refused = try { painter_file(good)?.is_empty() } catch { sanguine.Problem { .. } => true }
+    assert refused
+}

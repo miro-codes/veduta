@@ -1,0 +1,7 @@
+Package {
+    name: "veduta"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Scheduler]
+    deps: [Dep { name: "sanguine", source: .Git { url: "https://github.com/miro-codes/sanguine.git", tag: "v0.2.0" }, caps: [.Scheduler] }]
+}

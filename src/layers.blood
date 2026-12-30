@@ -1,0 +1,309 @@
+namespace veduta
+
+// The few layers that these two models need and Sanguine does not have. The heavy ones, convolution
+// and attention, come from Sanguine. Like there, only + - * / and square roots touch the numbers, and
+// every sum has one fixed order, so the same picture gives the same world on every computer.
+
+@inline(always)
+fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// Eight numbers from `xs[at..]`, with zeros where fewer are left.
+@inline(always)
+fn load8(xs: [f32], at: u64) -> simd<f32, 8> {
+    if at + 8 <= xs.len() { return std.simd.f32x8.load_slice(xs, at) }
+    let t: [f32; 8] = [0.0; 8]
+    for i in at..xs.len() { t[i - at] = xs[i] }
+    std.simd.f32x8.from_array(t)
+}
+
+@inline(always)
+fn store8(v: simd<f32, 8>, mut xs: [f32], at: u64) {
+    if at + 8 <= xs.len() {
+        std.simd.f32x8.store_slice(v, mut xs, at)
+        return
+    }
+    let t = std.simd.f32x8.to_array(v)
+    for i in at..xs.len() { xs[i] = t[i - at] }
+}
+
+@inline(always)
+fn number(bytes: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) }
+
+/// e^x for x from -87 to 0, eight at a time.
+@inline(always)
+@overflow(wrap)
+priv fn exp8(x0: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.clamp(x0, -87.0, 88.0)
+    let magic = splat(12582912.0)
+    let z = x * splat(1.44269504) + magic
+    let n = z - magic
+    let r = x - n * splat(0.693359375)
+    r = r - n * splat(-0.000212194440)
+    let p = splat(0.00019875691500)
+    p = p * r + splat(0.0013981999507)
+    p = p * r + splat(0.0083334519073)
+    p = p * r + splat(0.041665795894)
+    p = p * r + splat(0.16666665459)
+    p = p * r + splat(0.50000001201)
+    let y = p * r * r + r + splat(1.0)
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(z, mut t, 0)
+    let e = (std.simd.u32x8.load(t, 0) + std.simd.u32x8.splat(127)) << std.simd.u32x8.splat(23)
+    std.simd.u32x8.store(e, mut t, 0)
+    y * std.simd.f32x8.load(t, 0)
+}
+
+/// x times the normal distribution function, after Abramowitz and Stegun 7.1.26.
+@inline(always)
+priv fn gelu8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = splat(1.0)
+    let a = std.simd.f32x8.abs(x) * splat(0.70710678118)
+    let t = one / (one + splat(0.3275911) * a)
+    let p = splat(1.061405429)
+    p = p * t + splat(-1.453152027)
+    p = p * t + splat(1.421413741)
+    p = p * t + splat(-0.284496736)
+    p = p * t + splat(0.254829592)
+    let tail = p * t * exp8(std.simd.f32x8.neg(a * a)) * splat(0.5)
+    x * std.simd.f32x8.select(x < splat(0.0), tail, one - tail)
+}
+
+/// GELU for every number of `x`.
+fn gelu(mut x: sanguine.Tensor) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut x.data.view_of_mut(), 16384) { _, mut part =>
+        let i: u64 = 0
+        while i < part.len() {
+            store8(gelu8(load8(part, i)), mut part, i)
+            i += 8
+        }
+    }
+}
+
+/// A copy of `x` without its negative numbers.
+fn relu(x: sanguine.Tensor) -> sanguine.Tensor needs { std.tasks.Tasks } {
+    let out = x.clone()
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), 16384) { _, mut part =>
+        let zero = splat(0.0)
+        let i: u64 = 0
+        while i < part.len() {
+            let v = load8(part, i)
+            store8(std.simd.f32x8.select(v > zero, v, zero), mut part, i)
+            i += 8
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn blend_row(mut to: [f32], from: [f32], s: simd<f32, 8>) {
+    let i: u64 = 0
+    while i < to.len() {
+        store8(load8(to, i) + load8(from, i) * s, mut to, i)
+        i += 8
+    }
+}
+
+@inline(always)
+fn add_row(mut to: [f32], from: [f32]) { blend_row(mut to, from, splat(1.0)) }
+
+/// `a[c] += b[c] * scale[c]` for every channel `c`.
+fn add_scaled(mut a: sanguine.Tensor, b: sanguine.Tensor, scale: [u8]) needs { std.tasks.Tasks } {
+    let (c, w) = (a.c, a.w)
+    let bs = b.data.view_of()
+    std.tasks.par_for_chunks_mut(mut a.data.view_of_mut(), c * w) { y, mut part =>
+        for o in 0..c {
+            let s = splat(number(scale, o))
+            let from = bs[(y * c + o) * w..(y * c + o + 1) * w]
+            blend_row(mut part[o * w..(o + 1) * w], from, s)
+        }
+    }
+}
+
+/// Another size, with straight lines between the old numbers. The corners stay in the corners.
+fn stretch(x: sanguine.Tensor, h: u64, w: u64) -> sanguine.Tensor needs { std.tasks.Tasks } {
+    let out = sanguine.Tensor.zeros(x.c, h, w)
+    let xs = x.data.view_of()
+    let (c, ow, oh) = (x.c, x.w, x.h)
+    let sx = if w > 1 { (ow - 1).to_f32() / (w - 1).to_f32() } else { 0.0 }
+    let sy = if h > 1 { (oh - 1).to_f32() / (h - 1).to_f32() } else { 0.0 }
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), c * w) { y, mut part =>
+        let fy = y.to_f32() * sy
+        let y0 = std.num.min(fy.to_u64(), oh - 1)
+        let y1 = std.num.min(y0 + 1, oh - 1)
+        let ty = fy - y0.to_f32()
+        for o in 0..c {
+            let a = xs[(y0 * c + o) * ow..(y0 * c + o + 1) * ow]
+            let b = xs[(y1 * c + o) * ow..(y1 * c + o + 1) * ow]
+            for i in 0..w {
+                let fx = i.to_f32() * sx
+                let x0 = std.num.min(fx.to_u64(), ow - 1)
+                let x1 = std.num.min(x0 + 1, ow - 1)
+                let tx = fx - x0.to_f32()
+                let top = a[x0] + (a[x1] - a[x0]) * tx
+                let low = b[x0] + (b[x1] - b[x0]) * tx
+                part[o * w + i] = top + (low - top) * ty
+            }
+        }
+    }
+    out
+}
+
+/// The end of a layer of the painter: numbers below zero count a fifth, everything gets a little louder.
+@inline(always)
+fn leaky8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let r = std.simd.f32x8.select(v < splat(0.0), v * splat(0.2), v) * splat(1.4142135)
+    std.simd.f32x8.clamp(r, -256.0, 256.0)
+}
+
+fn leaky(mut x: sanguine.Tensor) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut x.data.view_of_mut(), 16384) { _, mut part =>
+        let i: u64 = 0
+        while i < part.len() {
+            store8(leaky8(load8(part, i)), mut part, i)
+            i += 8
+        }
+    }
+}
+
+@inline(always)
+priv fn each_row(near: [f32], step: u64, k: [f32; 9], bias: simd<f32, 8>, mut row: [f32]) {
+    let i: u64 = 0
+    while i < row.len() {
+        let sum = bias
+        for r in 0..3 {
+            let at = r * step + i
+            sum = sum + std.simd.f32x8.load_slice(near, at) * splat(k[r * 3])
+            sum = sum + std.simd.f32x8.load_slice(near, at + 1) * splat(k[r * 3 + 1])
+            sum = sum + std.simd.f32x8.load_slice(near, at + 2) * splat(k[r * 3 + 2])
+        }
+        store8(leaky8(sum), mut row, i)
+        i += 8
+    }
+}
+
+/// Every channel for itself: each output is a weighted sum of the 3 x 3 inputs around it, with zeros
+/// around the border, and `leaky` at the end.
+fn each(x: sanguine.Tensor, layer: sanguine.Layer) -> sanguine.Tensor needs { std.tasks.Tasks } {
+    let out = sanguine.Tensor.zeros(x.c, x.h, x.w)
+    let xs = x.data.view_of()
+    let (c, h, w) = (x.c, x.h, x.w)
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), c * w) { y, mut part =>
+        // Three rows with a zero on either side, and a few more so that eight always fit.
+        let near = Vec.filled<f32>(3 * (w + 10), 0.0)
+        let step = w + 10
+        for o in 0..c {
+            for r in 0..3 {
+                if y + r == 0 || y + r > h {
+                    std.slice.fill(mut near.slice_mut(r * step, (r + 1) * step), 0.0)
+                    continue
+                }
+                let from = ((y + r - 1) * c + o) * w
+                let _ = std.slice.copy_from(mut near.slice_mut(r * step + 1, r * step + 1 + w), xs[from..from + w])
+            }
+            let k: [f32; 9] = [0.0; 9]
+            for i in 0..9 { k[i] = number(layer.weight, o * 9 + i) }
+            let bias = splat(number(layer.bias, o))
+            each_row(near.view_of(), step, k, bias, mut part[o * w..(o + 1) * w])
+        }
+    }
+    out
+}
+
+/// Half the size: 1, 3, 3 and 1 eighths of four neighbours in both directions.
+fn halve(x: sanguine.Tensor) -> sanguine.Tensor needs { std.tasks.Tasks } {
+    let (c, h, w) = (x.c, x.h, x.w)
+    let out = sanguine.Tensor.zeros(c, h / 2, w / 2)
+    let xs = x.data.view_of()
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), c * (w / 2)) { y, mut part =>
+        let line = Vec.filled<f32>(w + 2, 0.0)
+        for o in 0..c {
+            std.slice.fill(mut line.view_of_mut(), 0.0)
+            for r in 0..4 {
+                if 2 * y + r == 0 || 2 * y + r > h { continue }
+                let from = ((2 * y + r - 1) * c + o) * w
+                let share = if r == 0 || r == 3 { 0.125f32 } else { 0.375f32 }
+                for i in 0..w { line[i + 1] += xs[from + i] * share }
+            }
+            for i in 0..w / 2 {
+                part[o * (w / 2) + i] = (line[2 * i] + line[2 * i + 3]) * 0.125 + (line[2 * i + 1] + line[2 * i + 2]) * 0.375
+            }
+        }
+    }
+    out
+}
+
+/// Twice the size: every new number is three quarters of the nearest old one and a quarter of the next.
+fn double(x: sanguine.Tensor) -> sanguine.Tensor needs { std.tasks.Tasks } {
+    let (c, h, w) = (x.c, x.h, x.w)
+    let out = sanguine.Tensor.zeros(c, 2 * h, 2 * w)
+    let xs = x.data.view_of()
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), c * 2 * w) { y, mut part =>
+        let line = Vec.filled<f32>(w + 2, 0.0)
+        let mine = y / 2
+        let other = if y % 2 == 0 { mine } else { mine + 2 }  // one too high, so that it never drops below 0
+        for o in 0..c {
+            for i in 0..w { line[i + 1] = xs[(mine * c + o) * w + i] * 0.75 }
+            if other > 0 && other <= h { for i in 0..w { line[i + 1] += xs[((other - 1) * c + o) * w + i] * 0.25 } }
+            for i in 0..w {
+                part[o * 2 * w + 2 * i] = line[i] * 0.25 + line[i + 1] * 0.75
+                part[o * 2 * w + 2 * i + 1] = line[i + 1] * 0.75 + line[i + 2] * 0.25
+            }
+        }
+    }
+    out
+}
+
+/// Brings the channels of every place to mean 0 and spread 1, then gives each its own factor and shift.
+fn level(x: sanguine.Tensor, layer: sanguine.Layer) -> sanguine.Tensor needs { std.tasks.Tasks } {
+    let out = sanguine.Tensor.zeros(x.c, x.h, x.w)
+    let xs = x.data.view_of()
+    let (c, w) = (x.c, x.w)
+    std.tasks.par_for_chunks_mut(mut out.data.view_of_mut(), c * w) { y, mut part =>
+        let from = xs[y * c * w..(y + 1) * c * w]
+        let n = splat(c.to_f32())
+        let i: u64 = 0
+        while i < w {
+            // The last few of a row are done one by one, everything else eight at a time.
+            let one = i + 8 > w
+            let sum = splat(0.0)
+            for o in 0..c { sum = sum + take(from, o * w + i, one) }
+            let mean = sum / n
+            let spread = splat(0.0)
+            for o in 0..c {
+                let d = take(from, o * w + i, one) - mean
+                spread = spread + d * d
+            }
+            let scale = splat(1.0) / std.simd.f32x8.sqrt(spread / n + splat(0.000001))
+            for o in 0..c {
+                let v = (take(from, o * w + i, one) - mean) * scale * splat(number(layer.weight, o)) + splat(number(layer.bias, o))
+                if one { part[o * w + i] = std.simd.f32x8.to_array(v)[0] } else { std.simd.f32x8.store_slice(v, mut part, o * w + i) }
+            }
+            i += if one { 1 } else { 8 }
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn take(xs: [f32], at: u64, one: bool) -> simd<f32, 8> { if one { splat(xs[at]) } else { std.simd.f32x8.load_slice(xs, at) } }
+
+test "half and double size keep an even area even" {
+    let x = sanguine.Tensor.zeros(2, 8, 8)
+    for i in 0..x.data.len() { x.data[i] = 3.0 }
+    provide { std.tasks.PoolTasks } {
+        assert (halve(x).at(1, 1, 2) - 3.0).abs() < 0.00001
+        assert (double(x).at(1, 7, 6) - 3.0).abs() < 0.00001
+        // Beyond the border there are zeros, so the outermost pixels get darker.
+        assert (double(x).at(0, 0, 4) - 2.25).abs() < 0.00001
+    }
+}
+
+test "stretching keeps the corners and draws straight lines between them" {
+    let x = sanguine.Tensor.zeros(1, 2, 2)
+    x.data[1] = 1.0
+    x.data[3] = 1.0
+    provide { std.tasks.PoolTasks } {
+        let y = stretch(x, 5, 5)
+        for r in 0..5 { for i in 0..5 { assert y.at(0, r, i) == i.to_f32() * 0.25 } }
+    }
+}

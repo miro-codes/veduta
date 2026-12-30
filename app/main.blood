@@ -1,0 +1,81 @@
+namespace app
+
+/// Turns a sentence, or a photo, into a place that one can walk around in.
+@derive(cli.Command)
+@cli.Command(after_help: "Examples:\n  veduta\n  veduta a cottage in a snowy forest, oil painting\n  veduta --picture holiday.jpg --out holiday.html")
+pub struct Options {
+    @cli.Command(positional: true, help: "What the place looks like, in English. Leave it out and a window opens")
+    sentence: Vec<str>,
+    @cli.Command(short: "s", help: "Which place to make for the sentence", default: "7")
+    seed: u64,
+    @cli.Command(help: "Start from this picture or photo instead of a sentence")
+    picture: Option<str>,
+    @cli.Command(short: "o", help: "The HTML file to write", default: "world.html")
+    out: str,
+    @cli.Command(help: "The folder of the three models, if not the usual one")
+    models: Option<str>,
+    @cli.Command(help: "Only fetch the models, if they are not there yet")
+    fetch: bool,
+    @cli.Command(help: "Where the window saves its worlds", default: ".")
+    folder: str,
+    @cli.Command(help: "The port of the window on this computer [default: a free one]", default: "0")
+    port: u16,
+    @cli.Command(help: "Only say the address, and leave the window to you")
+    no_window: bool,
+    @cli.Command(help: "Also write the pictures of every sheet, with this start of their names")
+    sheets: Option<str>,
+}
+
+pub struct Trouble { pub what: str }
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// Lets go of a file. Windows does not rename or delete a file that is still in use.
+fn close(move m: std.ReadMap) needs { std.sys.Stdio } {
+    try { std.ReadMap.close(move m)? } catch { std.os.Errno { .. } => say("veduta: could not let go of a file") }
+}
+
+priv fn map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? }
+
+priv fn work(o: Options) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Trouble, sanguine.Problem, std.sys.IoError } {
+    let name = std.text.join(o.sentence, " ")
+    let files = models_at(o.models)?
+    if o.fetch { return }
+    let drawing = map(files.drawing)?
+    defer close(move drawing)
+    let looking = map(files.looking)?
+    defer close(move looking)
+    let filling = map(files.filling)?
+    defer close(move filling)
+    let models = Models { sanguine: sanguine.Model.open(drawing.view_of())?, depth: veduta.Depth.open(looking.view_of())?, painter: veduta.Painter.open(filling.view_of())? }
+    if name.is_empty() && o.picture.is_none() { return window(models, o.folder, o.port, o.no_window)? }
+    let t = std.sys.Clock.now()
+    let start = if o.picture is .Some(path) { opened(path, std.sys.Fs.read(path)?)? } else { models.sanguine.draw(name, sanguine.Canvas { seed: o.seed })? }
+    let drawn = std.sys.Clock.now()
+    let world = veduta.World.build(start, models.depth, models.painter)?
+    let built = std.sys.Clock.now()
+    if o.sheets is .Some(path) {
+        for i in 0..world.sheets.len() {
+            let (color, shape) = world.sheets[i].images()
+            std.sys.Fs.write("$path-$i.png", color)?
+            std.sys.Fs.write("$path-$i-shape.png", shape)?
+        }
+    }
+    std.sys.Fs.write(o.out, std.bytes.of_str(page(world, name)))?
+    say("${o.out}: picture ${(drawn - t) / 1000000} ms, world ${(built - drawn) / 1000000} ms, ${world.sheets.len()} sheets")
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    let trouble = try {
+        let o = cli.parse_versioned<Options>("veduta", "0.1.0", std.os.args())?
+        provide { std.tasks.PoolTasks } { work(o)? }
+        return 0
+    } catch {
+        Trouble { what } => what,
+        sanguine.Problem { what } => what,
+        std.sys.IoError { path, kind } => "$path: ${kind.message()}",
+        u => { return cli.report(u) },
+    }
+    say("veduta: $trouble")
+    1
+}

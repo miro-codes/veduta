@@ -1,0 +1,246 @@
+namespace app
+
+// The window: a page in the browser, and a small server for it that only this computer can reach. The
+// page asks for the picture and then for one step of the world after the other, so that there is always
+// something to see. When the window closes, the server ends.
+
+/// What the browser has asked for.
+priv struct Request { method: str, path: str, host: str, origin: str, from: u64, size: u64 }
+
+/// More than any photo needs.
+const MOST: u64 = 50331648
+
+/// The start of a request, once all of it has arrived.
+priv fn request(bytes: [u8]) -> Option<Request> fails { Trouble } {
+    let head: u64 = 0
+    let end = std.num.min(bytes.len(), 65540)
+    while head + 4 <= end && !std.bytes.eq(bytes[head..head + 4], b"\r\n\r\n") { head += 1 }
+    if head + 4 > end {
+        if bytes.len() > 65536 { fail Trouble { what: "too many headers" } }
+        return .None
+    }
+    let r = Request { method: "", path: "", host: "", origin: "", from: head + 4, size: 0 }
+    let first = true
+    for line in std.text.from_utf8_lossy(bytes[0..head]).split("\r\n") {
+        if first {
+            let words = [w.clone() for w in line.split(" ")]
+            if words.len() != 3 { fail Trouble { what: "this is not HTTP" } }
+            r.method = words[0].clone()
+            r.path = words[1].clone()
+            first = false
+            continue
+        }
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { continue }
+        let value = line[colon + 1..].trim()
+        match std.text.lower(line[0..colon]) {
+            "host" => { r.host = value.clone() },
+            "origin" => { r.origin = value.clone() },
+            "content-length" => {
+                r.size = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => MOST + 1 }
+                if r.size > MOST { fail Trouble { what: "this file is too large" } }
+            },
+            _ => (),
+        }
+    }
+    .Some(r)
+}
+
+/// Whether the page itself is asking. Another page in the same browser could try as well, and must not
+/// be able to make, save or read anything.
+priv fn is_ours(r: Request, port: u16) -> bool {
+    if r.host != "127.0.0.1:$port" && r.host != "localhost:$port" { return false }
+    let here = "http://${r.host}"
+    if r.method == "GET" { r.origin.is_empty() || r.origin == here } else { r.origin == here }
+}
+
+/// The world that is being made or shown, if there is one. `turn` tells it from the ones before.
+priv struct Shown { turn: u64, name: str, seed: u64, making: Vec<veduta.Making> }
+
+priv struct Answer { status: str, kind: str, body: Vec<u8> }
+
+priv fn told(text: str) -> Answer { Answer { status: "200 OK", kind: "application/json", body: std.bytes.of_str(text) } }
+
+priv fn missing() -> Answer { Answer { status: "404 Not Found", kind: "text/plain", body: std.bytes.of_str("not here") } }
+
+/// What the page needs to know about a new picture.
+priv fn begin(mut shown: Shown, name: str, seed: u64, picture: sanguine.Picture) -> Answer {
+    shown = Shown { turn: shown.turn + 1, name: name.clone(), seed, making: [veduta.Making.new(picture)] }
+    told("{\"turn\":${shown.turn},\"steps\":${veduta.STEPS},\"picture\":${link(picture.png(""))}}")
+}
+
+priv fn number_of(given: std.json.Value, key: str) -> u64 fails { Trouble } {
+    let v = given.get(key) catch { _ => fail Trouble { what: "$key is missing" } }
+    let .Some(n) = v.as_u64() else { fail Trouble { what: "$key is not a number" } }
+    n
+}
+
+priv fn text_of(given: std.json.Value, key: str) -> str fails { Trouble } {
+    let v = given.get(key) catch { _ => fail Trouble { what: "$key is missing" } }
+    let .Some(t) = v.as_str() else { fail Trouble { what: "$key is not a text" } }
+    t.clone()
+}
+
+/// The three models.
+struct Models { sanguine: sanguine.Model, depth: veduta.Depth, painter: veduta.Painter }
+
+/// Does what the page asks for.
+priv fn reply(r: Request, body: [u8], models: Models, folder: str, mut shown: Shown) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble, sanguine.Problem, std.sys.IoError } {
+    if r.method == "GET" && r.path == "/" { return Answer { status: "200 OK", kind: "text/html; charset=utf-8", body: std.bytes.of_str(app.page.PAGE) } }
+    if r.method != "POST" { return missing() }
+    if r.path == "/photo" { return begin(mut shown, "photo", 0, opened("this file", body)?) }
+    let given = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => { fail Trouble { what: "this is not JSON" } } }
+    if r.path == "/draw" {
+        let sentence = text_of(given, "sentence")?.trim().clone()
+        if sentence.is_empty() { fail Trouble { what: "say what the place looks like" } }
+        let seed = number_of(given, "seed")?
+        return begin(mut shown, sentence, seed, models.sanguine.draw(sentence, sanguine.Canvas { seed })?)
+    }
+    // Everything else is about the world on the screen, and not about one from before.
+    if number_of(given, "turn")? != shown.turn { fail Trouble { what: "there is another world by now" } }
+    if shown.making.is_empty() { fail Trouble { what: "there is no world yet" } }
+    match r.path {
+        "/step" => {
+            let before = shown.making[0].sheets.len()
+            shown.making[0].step(models.depth, models.painter)?
+            let world = if shown.making[0].sheets.len() > before { described(shown.making[0].world(), shown.name) } else { "null" }
+            told("{\"steps\":${shown.making[0].steps},\"done\":${shown.making[0].done},\"world\":$world}")
+        }
+        "/save" => {
+            if shown.making[0].sheets.is_empty() { fail Trouble { what: "there is no world yet" } }
+            std.sys.Fs.make_dir_all(folder)?
+            let path = free_name(folder, if shown.seed > 0 { "${slug(shown.name)}-${shown.seed}" } else { slug(shown.name) })?
+            std.sys.Fs.write(path, std.bytes.of_str(page(shown.making[0].world(), shown.name)))?
+            told("{\"file\":${json(std.path.resolve(path)?)}}")
+        }
+        _ => missing()
+    }
+}
+
+/// Sends some bytes. False if the browser has gone away in the meantime, and then nobody misses them.
+priv fn send(fd: i32, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let sent = try {
+        std.sys.Net.send(f, bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move f)
+    sent
+}
+
+/// The answer with its headers. The page may load nothing from elsewhere.
+priv fn Answer.bytes(a: Answer) -> Vec<u8> {
+    let head = "HTTP/1.1 ${a.status}\r\nContent-Type: ${a.kind}\r\nContent-Length: ${a.body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n\r\n"
+    let out = std.bytes.of_str(head)
+    out.push_bytes(a.body)
+    out
+}
+
+/// One connection of the browser. The page keeps one open for as long as its window is there.
+priv struct Guest { inbox: std.bytes.Bytes, stays: bool }
+
+priv fn goodbye(mut guests: Map<i32, Guest>, mut queue: std.sys.Poller, fd: i32) needs { std.sys.Net, std.sys.Poll } {
+    let _ = guests.remove(fd)
+    std.sys.Poll.deregister(mut queue, fd) ?? ()
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+/// Takes what a connection has to say. True if it is done with.
+priv fn listen_to(fd: i32, mut g: Guest, port: u16, models: Models, folder: str, mut shown: Shown) -> bool needs { std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let f = std.os.from_raw(fd)
+    let got = try { std.sys.Net.recv_upto(f, mut g.inbox, 262144)? } catch { std.sys.IoError { .. } => 0 }
+    let _ = std.os.into_raw(move f)
+    if got == 0 { return true }
+    if g.stays { return false }
+    let answer = try {
+        let .Some(r) = request(g.inbox.view_of())? else { return false }
+        if g.inbox.len() < r.from + r.size { return false }
+        if !is_ours(r, port) { Answer { status: "403 Forbidden", kind: "text/plain", body: std.bytes.of_str("only for the page of this program") } } else if r.method == "GET" && r.path == "/here" {
+            g.stays = send(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n\r\n: hello\n\n")
+            return !g.stays
+        } else { reply(r, g.inbox.view_of()[r.from..r.from + r.size], models, folder, mut shown)? }
+    } catch {
+        Trouble { what } | sanguine.Problem { what } => Answer { status: "400 Bad Request", kind: "text/plain; charset=utf-8", body: std.bytes.of_str(what) },
+        std.sys.IoError { path, kind } => Answer { status: "500 Internal Server Error", kind: "text/plain; charset=utf-8", body: std.bytes.of_str("$path: ${kind.message()}") },
+    }
+    let _ = send(fd, answer.bytes())
+    true
+}
+
+/// Opens an address as a click would.
+priv fn show(url: str) needs { std.sys.Process, std.sys.Stdio } {
+    let (program, args): (str, Vec<str>) = match std.os.target() {
+        .Windows => ("rundll32", ["url.dll,FileProtocolHandler", url.clone()]),
+        .MacOs => ("open", [url.clone()]),
+        _ => ("sh", ["-c", "xdg-open \"$1\" >/dev/null 2>&1 &", "sh", url.clone()]),
+    }
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    try { let _ = std.sys.Process.run_status(c)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Please open this address in a browser yourself.") }
+}
+
+/// Serves the page until its window closes.
+fn window(models: Models, folder: str, wish: u16, quiet: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(wish), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move door)
+    let port = std.sys.Net.local_port(door)?
+    let queue = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut queue) ?? ()
+    let guests: Map<i32, Guest> = Map.new()
+    let shown = Shown { turn: 0, name: "", seed: 0, making: [] }
+    std.sys.Poll.register(mut queue, door.borrow().raw_fd(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let url = "http://127.0.0.1:$port/"
+    std.sys.Stdio.write_out("The window is at $url\nThe program ends when you close it.\n")?
+    if !quiet { show(url) }
+    let ready = Vec.new<std.sys.PollEvent>()
+    // Since when there is no window. Before the first one, there is all the time in the world.
+    let alone = Option<u64>.None
+    let seen = false
+    loop {
+        let _ = std.sys.Poll.wait(mut queue, mut ready, .Some(1000000000))?
+        for e in ready {
+            if e.token.raw == 0 {
+                let guest = std.sys.Net.accept(door)?
+                let fd = std.os.into_raw(move guest)
+                std.sys.Poll.register(mut queue, fd, std.sys.Token { raw: fd.to_u64() + 1 }, std.sys.Interest.of(.Readable))?
+                guests.insert(fd, Guest { inbox: std.bytes.Bytes.new(), stays: false })
+                continue
+            }
+            let fd = (e.token.raw - 1).to_i32()
+            let .Some(g) = guests.remove(fd) else { continue }
+            let done = listen_to(fd, mut g, port, models, folder, mut shown)
+            if g.stays { seen = true }
+            guests.insert(fd, move g)
+            if done { goodbye(mut guests, mut queue, fd) }
+        }
+        let windows: u64 = 0
+        for g in guests.values_view() { if g.stays { windows += 1 } }
+        // A page that loads again is away for a moment, too.
+        if windows > 0 || !seen { alone = .None } else if alone is .Some(since) {
+            if std.perf.now_ns() - since > 4000000000 { break }
+        } else { alone = .Some(std.perf.now_ns()) }
+    }
+    let left = Vec.new<i32>()
+    for fd in guests.keys_view() { left.push(fd) }
+    for fd in left { goodbye(mut guests, mut queue, fd) }
+}
+
+test "requests are read piece by piece, and only our own page gets an answer" {
+    let text = "POST /draw HTTP/1.1\r\nHOST: 127.0.0.1:80\r\nOrigin: http://127.0.0.1:80\r\nContent-Length:  5\r\n\r\nhello"
+    for n in 0..text.len() - 5 { assert request(text[0..n])? is .None }
+    let .Some(r) = request(text)? else { assert false }
+    assert r.method == "POST" && r.path == "/draw" && r.size == 5 && std.bytes.eq(std.bytes.of_str(text)[r.from..], b"hello")
+    assert is_ours(r, 80) && !is_ours(r, 81)
+    // Another page, a name that points here, a page without an origin, one that only looks, and a mix.
+    let other = ["Host: 127.0.0.1:80\r\nOrigin: http://evil.example", "Host: evil.example:80\r\nOrigin: http://evil.example:80", "Host: 127.0.0.1:80", "Host: 127.0.0.1:80\r\nOrigin: null", "Origin: http://127.0.0.1:80", "Host: localhost:80\r\nOrigin: http://127.0.0.1:80"]
+    for head in other {
+        let .Some(r) = request("POST /save HTTP/1.1\r\n$head\r\n\r\n")? else { assert false }
+        assert !is_ours(r, 80)
+    }
+    let .Some(plain) = request("GET / HTTP/1.1\r\nHost: localhost:80\r\n\r\n")? else { assert false }
+    assert is_ours(plain, 80)
+    for wrong in ["hello\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n"] {
+        let stopped = try { request(wrong)? is .None } catch { Trouble { .. } => true }
+        assert stopped
+    }
+}

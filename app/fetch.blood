@@ -1,0 +1,194 @@
+namespace app
+
+// The first start: fetches the three models from where their authors have published them, checks every
+// file, and makes them small enough to be read quickly.
+
+const PAINTER: str = "https://huggingface.co/IDKiro/sdxs-512-dreamshaper"
+
+/// One exact version of each, so that everybody ends up with the same bits.
+const SDXS: str = "IDKiro/sdxs-512-dreamshaper/resolve/76f720262bb051da75666b22c902a78c8e16c763"
+const DEPTH: str = "depth-anything/Depth-Anything-V2-Small-hf/resolve/5426e4f0f36572d16453bbda7a8389317b1bef99"
+const MIGAN: str = "andraniksargsyan/migan/resolve/1538c135034b8cfe7a8472f34d09c8a5a45b17a7"
+
+/// One published file.
+priv struct Part { name: str, from: str, path: str, size: u64, sha256: str }
+
+@derive(Copy)
+priv enum Making { Shrunken, AsItIs, Unpacked }
+
+/// One of the three models, and what it has to be on every computer.
+priv struct Kit { file: str, size: u64, sha256: str, about: str, making: Making, parts: Vec<Part> }
+
+priv fn kits() -> Vec<Kit> {
+    [
+        Kit {
+            file: "sdxs-512.sanguine", size: 454430144, about: "SDXS-512-DreamShaper, which paints", making: .Shrunken,
+            sha256: "198fd6ede6d30c2f6ae9b3dc001a2ffcac42139fab7328a004a56711c7331894",
+            parts: [
+                Part { name: "merges", from: SDXS, path: "tokenizer/merges.txt", size: 524619, sha256: "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a" },
+                Part { name: "text", from: SDXS, path: "text_encoder/model.safetensors", size: 492265168, sha256: "5cd76eb3ed326974cfd66795384e890742dfdb5a80f5f4e4cb1547d51ec75d86" },
+                Part { name: "unet", from: SDXS, path: "unet/diffusion_pytorch_model.safetensors", size: 1263018648, sha256: "a9cb7932239b22d318f20d80c0062be5f06c9e96b620d3719db49b31f23927cf" },
+                Part { name: "vae", from: SDXS, path: "vae/diffusion_pytorch_model.safetensors", size: 9793292, sha256: "d7956d561b1efbd861ad9b03fd8f01510f9e87eddc07bdfd20837009433f6ee5" },
+            ],
+        },
+        Kit {
+            file: "depth.safetensors", size: 99173660, about: "Depth Anything V2 Small, which sees how far away things are", making: .AsItIs,
+            sha256: "3152477ce0d8d6978d76b995120de97cb5b928701fd0f817769f59e249a16b70",
+            parts: [Part { name: "depth", from: DEPTH, path: "model.safetensors", size: 99173660, sha256: "3152477ce0d8d6978d76b995120de97cb5b928701fd0f817769f59e249a16b70" }],
+        },
+        Kit {
+            file: "fill.safetensors", size: 26382656, about: "MI-GAN, which paints what is hidden", making: .Unpacked,
+            sha256: "d30627324828cbb4d58f90aad1cf336674ccdfdc7b12deaf7644d91d4622b404",
+            parts: [Part { name: "fill", from: MIGAN, path: "migan.onnx", size: 29546882, sha256: "593eba0b7e04730f1b61c0a3cbca68d97d8d6a7ff5c6a44a7b9d7fcd880fc5ae" }],
+        },
+    ]
+}
+
+/// The files of the three models.
+struct Files { drawing: str, looking: str, filling: str }
+
+priv fn under(folder: Option<str>, name: str) -> Option<str> { .Some(std.path.join(folder?, name)) }
+
+/// Where a program keeps its models between two starts: the folder in `variable`, or the usual place.
+priv fn home(variable: str, name: str) -> str needs { std.sys.Env } fails { Trouble } {
+    if std.sys.Env.var_non_empty(variable) is .Some(own) { return own }
+    let base = match std.os.target() {
+        .Windows => std.sys.Env.var_non_empty("LOCALAPPDATA"),
+        .MacOs => under(std.sys.home_dir(), "Library/Caches"),
+        _ => std.sys.Env.var_non_empty("XDG_CACHE_HOME"),
+    }
+    if base is .None { base = under(std.sys.home_dir(), ".cache") }
+    let .Some(b) = base else { fail Trouble { what: "there is no home folder for the models, please name a folder with --models" } }
+    std.path.join(b, name)
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.stat(path)?.len } else { 0 }
+}
+
+/// Whether a finished model is there. It may also be a link to one in another place.
+priv fn is_there(path: str, size: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        let whole = file.view_of().len() == size
+        close(move file)
+        whole
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// The three models: in the folder named, or in the usual one. What is missing there is fetched.
+fn models_at(named: Option<str>) -> Files needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Trouble, sanguine.Problem, std.sys.IoError } {
+    let folder = if named is .Some(own) { own.clone() } else { home("VEDUTA_HOME", "veduta")? }
+    let found = Vec.new<str>()
+    let missing = Vec.new<Kit>()
+    let size: u64 = 0
+    for k in kits() {
+        let path = std.path.join(folder, k.file)
+        if is_there(path, k.size) {
+            found.push(move path)
+            continue
+        }
+        // Whoever has Sanguine has the largest one already.
+        let other = std.path.join(home("SANGUINE_HOME", "sanguine")?, k.file)
+        if named is .None && is_there(other, k.size) {
+            found.push(move other)
+            continue
+        }
+        for p in k.parts { size += p.size }
+        found.push(move path)
+        missing.push(k.clone())
+    }
+    if !missing.is_empty() {
+        say("First start: Veduta fetches its models (${(size + 500000) / 1000000} MB). This happens once.")
+        say("Each has a license of its own, and the one that paints has rules of use: $PAINTER")
+        say("If it gets interrupted, just start again.")
+        std.sys.Fs.make_dir_all(folder)?
+        for k in missing { fetch(k, folder)? }
+        say("\nReady. From now on this needs no internet.\n")
+    }
+    Files { drawing: found[0].clone(), looking: found[1].clone(), filling: found[2].clone() }
+}
+
+/// Fetches one file with curl, which Windows, macOS and nearly every Linux bring along.
+/// A broken connection costs nothing: the next try carries on where the last one stopped.
+priv fn download(url: str, to: str, size: u64) needs { std.sys.Fs, std.sys.Process } fails { Trouble, std.sys.IoError } {
+    let have = size_of(to)?
+    while have < size {
+        let c = std.sys.command("curl")
+        for a in ["--fail", "--location", "--progress-bar", "--retry", "3", "--connect-timeout", "30"] { std.sys.arg(mut c, a) }
+        // Give up on a connection that has gone quiet for a minute.
+        for a in ["--speed-limit", "1000", "--speed-time", "60"] { std.sys.arg(mut c, a) }
+        for a in ["--continue-at", "-", "--output", to.clone(), url.clone()] { std.sys.arg(mut c, a) }
+        c.stdout = .Inherit
+        c.stderr = .Inherit
+        try { let _ = std.sys.Process.run_status(c)? } catch {
+            std.sys.IoError { .. } => { fail Trouble { what: "this needs the program curl, please install it and start again" } },
+        }
+        let now = size_of(to)?
+        if now <= have { fail Trouble { what: "could not fetch $url" } }
+        have = now
+    }
+}
+
+priv fn print_of(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+/// Fails, and removes the file, if a download is not what its author has published.
+priv fn check(p: Part, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    let good = print_of(file.view_of()) == p.sha256
+    close(move file)
+    if good { return }
+    std.sys.Fs.remove(path)?
+    fail Trouble { what: "the file ${p.path} arrived damaged and was removed, please start again" }
+}
+
+priv fn fetch(k: Kit, folder: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Trouble, sanguine.Problem, std.sys.IoError } {
+    say("\n${k.about}")
+    let site = std.sys.Env.var_non_empty("HF_ENDPOINT") ?? "https://huggingface.co"
+    let files = Vec.new<str>()
+    for p in k.parts {
+        let to = std.path.join(folder, "${p.name}.part")
+        say("  ${p.path} (${(p.size + 500000) / 1000000} MB)")
+        download("$site/${p.from}/${p.path}", to, p.size)?
+        check(p, to)?
+        files.push(move to)
+    }
+    let path = std.path.join(folder, k.file)
+    match k.making {
+        .AsItIs => { std.sys.Fs.rename(files[0], path)? },
+        .Unpacked => {
+            let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(files[0]))?
+            defer close(move file)
+            finish(k, path, veduta.painter_file(file.view_of())?)?
+        },
+        .Shrunken => {
+            say("  shrinking it to a quarter of its size ...")
+            let s = sanguine.Shrinker.new(k.size)
+            let i: u64 = 0
+            for p in k.parts {
+                add(mut s, p, files[i])?
+                i += 1
+            }
+            let model = s.finish("{\"format\":\"sanguine1\",\"source\":\"$PAINTER\",\"license\":\"openrail++\",\"changes\":\"large matrices rounded to 8 bits per weight\"}")?
+            finish(k, path, model.view_of())?
+        },
+    }
+    for f in files { if std.sys.Fs.exists(f)? { std.sys.Fs.remove(f)? } }
+}
+
+priv fn add(mut s: sanguine.Shrinker, p: Part, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { sanguine.Problem, std.sys.IoError } {
+    let file = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer close(move file)
+    let bytes = file.view_of()
+    if p.name == "merges" { s.keep(p.name, bytes) } else {
+        // Veduta only paints, so the half that reads pictures stays out.
+        s.add(p.name, sanguine.Weights.open(bytes)?, if p.name == "vae" { "encoder." } else { "-" })?
+    }
+}
+
+/// Writes a finished model, if it came out as it does everywhere else.
+priv fn finish(k: Kit, path: str, model: [u8]) needs { std.sys.Fs } fails { Trouble, std.sys.IoError } {
+    let print = print_of(model)
+    if print != k.sha256 { fail Trouble { what: "the model ${k.file} came out wrong ($print), please report this" } }
+    std.sys.Fs.write_atomic(path, model)?
+}

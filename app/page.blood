@@ -1,0 +1,516 @@
+namespace app.page
+
+/// The page that shows a world. Made from page.html by page.sh.
+pub const PAGE: str = r##"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Veduta</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 512 512%22 role=%22img%22 aria-label=%22Veduta%22%3E%3Ctitle%3EVeduta%3C/title%3E%3CclipPath id=%22k%22%3E%3Cpath d=%22M88 472V184A168 168 0 0 1 424 184V472A24 24 0 0 1 400 496H112A24 24 0 0 1 88 472Z%22/%3E%3C/clipPath%3E%3Cg clip-path=%22url(%23k)%22%3E%3Cpath fill=%22%23C8412E%22 d=%22M80 0H432V512H80Z%22/%3E%3Ccircle cx=%22256%22 cy=%22186%22 r=%2254%22 fill=%22%23FCEBD2%22/%3E%3Cpath fill=%22%238E2519%22 d=%22M20 400L142 242Q155 226 168 242L256 352L344 242Q357 226 370 242L492 400V512H20Z%22/%3E%3Cpath fill=%22%23631810%22 d=%22M80 372Q168 334 256 334T432 372V512H80Z%22/%3E%3Cpath fill=%22%23FCEBD2%22 d=%22M248 334H264C268 372 312 384 306 418C302 446 326 470 356 512H156C178 470 226 452 232 416C237 386 244 372 248 334Z%22/%3E%3C/g%3E%3C/svg%3E">
+<style>
+  :root { --chalk: #c8412e; --paper: #f4e3cb; --dark: #1e1310; color-scheme: dark }
+  * { box-sizing: border-box }
+  html, body { margin: 0; height: 100%; background: var(--dark); overflow: hidden; font: 16px/1.5 Georgia, "Times New Roman", serif; color: var(--paper) }
+  canvas, #first { position: fixed; inset: 0; width: 100%; height: 100%; display: block }
+  canvas { cursor: grab; touch-action: none; outline: none; opacity: 0; transition: opacity 1.2s }
+  canvas.on { opacity: 1 }
+  canvas.held { cursor: grabbing }
+  /* The first look shows the picture a little enlarged, exactly as the world starts. */
+  #first { object-fit: cover; transform: scale(1.0526); opacity: 0; transition: opacity 1.2s }
+  #first.on { opacity: 1 }
+  #hint, #news { position: fixed; left: 0; right: 0; margin: 0; padding: 0 1em; text-align: center; pointer-events: none; text-shadow: 0 1px 6px #000c, 0 0 2px #000c; transition: opacity .8s }
+  #hint { bottom: 1.2rem }
+  #hint b { display: block; font-weight: normal; font-size: 1.35em }
+  #hint span { font-size: .85em }
+  body.making #hint { bottom: 8.6rem }
+  body.making #hint b { display: none }
+  .gone { opacity: 0 }
+
+  form { display: none; position: fixed; left: 50%; bottom: 1.2rem; transform: translateX(-50%); width: min(46rem, calc(100% - 2rem)); transition: bottom .9s cubic-bezier(.3, .8, .3, 1), opacity .5s }
+  body.making form { display: block }
+  body.start form { bottom: 50%; transform: translate(-50%, 50%) }
+  body.busy form { opacity: 0; pointer-events: none }
+  h1 { display: none; margin: 0 0 1rem; font-weight: normal; font-size: clamp(1.6rem, 5vw, 2.6rem); line-height: 1.2; text-align: center }
+  body.start h1 { display: block }
+  #logo { display: none; height: 5.6rem; margin: 0 auto 1.1rem }
+  body.start #logo { display: block }
+  #line { display: flex; gap: .4rem; padding: .4rem; background: #1e1310d9; border: 1px solid #f4e3cb40; border-radius: .8rem; backdrop-filter: blur(6px) }
+  #line:focus-within { border-color: var(--paper) }
+  #sentence { flex: 1; min-width: 0; padding: .45rem .7rem; font: inherit; font-size: 1.1rem; color: inherit; background: none; border: 0; outline: none }
+  #sentence::placeholder { color: #f4e3cb80 }
+  button { font: inherit; color: inherit; background: none; border: 0; border-radius: .5rem; padding: .45rem .8rem; cursor: pointer; white-space: nowrap }
+  button:hover { background: #f4e3cb1f }
+  button:focus-visible { outline: 2px solid var(--paper); outline-offset: 1px }
+  #go { background: var(--chalk); color: #fff }
+  #go:hover { background: #d94f3a }
+  #more { display: flex; flex-wrap: wrap; justify-content: center; gap: .2rem; margin-top: .4rem; font-size: .92rem; text-shadow: 0 1px 4px #000c }
+  #more button { background: #1e1310d9; padding: .3rem .8rem }
+  #more button:hover { background: #4a332b }
+  body.start #again, body.start #save { display: none }
+  #ideas { display: none; flex-wrap: wrap; justify-content: center; gap: .5rem; margin-top: 1.4rem }
+  body.start #ideas { display: flex }
+  #ideas button { border: 1px solid #f4e3cb40; font-size: .92rem; white-space: normal }
+  #note { display: none; margin: .7rem 0 0; text-align: center; font-size: .9rem; color: #f4e3cbb3 }
+  body.start #note { display: block }
+
+  #news { top: 1.2rem; font-size: 1.05rem }
+  body.busy #news { top: auto; bottom: 2.6rem }
+  #bar { position: fixed; left: 0; bottom: 0; height: 4px; width: 0; background: var(--chalk); opacity: 0; transition: width .8s, opacity .8s }
+  body.busy #bar { opacity: 1 }
+  body.drop::after { content: ""; position: fixed; inset: .8rem; border: 3px dashed var(--paper); border-radius: 1rem; pointer-events: none }
+  @media (max-width: 34rem) { #line { flex-wrap: wrap } #sentence { flex-basis: 100% } #go { flex: 1 } }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important } }
+</style>
+<img id="first" alt="">
+<canvas id="c" tabindex="0"></canvas>
+<p id="hint" class="gone"><b></b><span></span></p>
+<form autocomplete="off">
+  <svg id="logo" xmlns="http://www.w3.org/2000/svg" viewBox="88 16 336 480" role="img" aria-label="Veduta"><title>Veduta</title><clipPath id="k"><path d="M88 472V184A168 168 0 0 1 424 184V472A24 24 0 0 1 400 496H112A24 24 0 0 1 88 472Z"/></clipPath><g clip-path="url(#k)"><path fill="#C8412E" d="M80 0H432V512H80Z"/><circle cx="256" cy="186" r="54" fill="#FCEBD2"/><path fill="#8E2519" d="M20 400L142 242Q155 226 168 242L256 352L344 242Q357 226 370 242L492 400V512H20Z"/><path fill="#631810" d="M80 372Q168 334 256 334T432 372V512H80Z"/><path fill="#FCEBD2" d="M248 334H264C268 372 312 384 306 418C302 446 326 470 356 512H156C178 470 226 452 232 416C237 386 244 372 248 334Z"/></g></svg>
+  <h1></h1>
+  <div id="line"><input id="sentence" type="text" maxlength="300" spellcheck="false"><button id="go"></button></div>
+  <div id="more"><button type="button" id="again"></button><button type="button" id="photo"></button><button type="button" id="save"></button></div>
+  <p id="note"></p>
+  <div id="ideas"></div>
+  <input id="file" type="file" accept="image/*" hidden>
+</form>
+<p id="news" role="status"></p>
+<div id="bar"></div>
+<script>
+const WORLD = /*WORLD*/null
+</script>
+<script>
+const $ = id => document.getElementById(id), canvas = $('c')
+const touch = matchMedia('(pointer: coarse)').matches
+const T = {
+  ask: 'Where would you like to go?', field: 'Describe a place, in English', go: 'Go there', again: 'Paint it differently', photo: 'Use a photo', save: 'Save this world',
+  note: 'Or drop a photo here.',
+  steps: ['Painting the picture …', 'Going on to the left and right …', 'How far away is everything?', 'What is hidden behind it?', 'And behind that?'],
+  saved: 'Saved: ', lost: 'The program does not answer any more. Please start it again.',
+  keys: touch ? 'Swipe to look · two fingers to walk' : 'Drag to look · W A S D or arrows to walk · Q E down, up',
+}
+
+const FOV = 60 * Math.PI / 180      // of the shorter side of the picture
+const FAR = 10                      // the farthest point is this much farther than the nearest
+const CUT = 0.035
+let world = null, W = 0, H = 0, SIDE = 0, LENS = 0, sheets = []
+const flat = location.hash.includes('flat'), still = location.hash.includes('still')
+const gl = flat ? null : canvas.getContext('webgl2', { antialias: true, alpha: false, preserveDrawingBuffer: true, failIfMajorPerformanceCaveat: !still })
+
+// ---- opening the pictures -----------------------------------------------------------------------
+const picture = async (src, w, h) => {
+  const image = await createImageBitmap(await (await fetch(src)).blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' })
+  const pen = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true })
+  pen.drawImage(image, 0, 0)
+  return pen.getImageData(0, 0, w, h).data
+}
+const inside = (v, n) => Math.min(n - 1, Math.max(0, v))
+async function load(next) {
+  // All pictures first: until then the world before stays as it is.
+  const images = await Promise.all(next.sheets.map(s => Promise.all([picture(s.color, next.width, next.height), picture(s.shape, next.width, next.height)])))
+  world = next; W = next.width; H = next.height; SIDE = W + 2; LENS = 2 * Math.tan(FOV / 2) / Math.min(W, H); sheets = []
+  let before = null
+  for (const [color, d] of images) {
+    // Behind the last sheet there is nothing, so it has no cuts and no holes.
+    const last = sheets.length === images.length - 1, cut = last ? 9 : CUT
+    const near = new Float32Array(W * H), solid = new Uint8Array(W * H)
+    for (let i = 0; i < W * H; i++) { near[i] = (d[i * 4] * 256 + d[i * 4 + 1]) / 65535; solid[i] = last ? 255 : d[i * 4 + 2] }
+    // Of the sheets behind only that counts which the sheet before does not show.
+    let use = null
+    if (before) {
+      use = new Uint8Array(W * H)
+      for (let i = 0; i < W * H; i++) if (before.solid[i] < 255 || Math.abs(near[i] - before.near[i]) > .002) {
+        const x = i % W, y = (i - x) / W
+        for (let v = Math.max(0, y - 2); v < Math.min(H, y + 3); v++) for (let u = Math.max(0, x - 2); u < Math.min(W, x + 3); u++) use[v * W + u] = 1
+      }
+    }
+    // Points in space. One more on every side, far outside, lets the picture go on beyond its edge.
+    const points = new Float32Array(SIDE * (H + 2) * 3)
+    for (let y = -1; y <= H; y++) for (let x = -1; x <= W; x++) {
+      const u = inside(x, W), v = inside(y, H), i = v * W + u, o = ((y + 1) * SIDE + x + 1) * 3
+      const z = 1 / (1 / FAR + (1 - 1 / FAR) * near[i]), out = Math.min(W, H) * .6
+      points[o] = (u + .5 + (x - u) * out - W / 2) * LENS * z
+      points[o + 1] = -(v + .5 + (y - v) * out - H / 2) * LENS * z
+      points[o + 2] = -z
+    }
+    // Four neighbours make a square, where the sheet is not cut.
+    const squares = new Uint32Array((W + 1) * (H + 1)), halves = []
+    let n = 0
+    const whole = (i, j, k) => (solid[i] || solid[j] || solid[k]) && (!use || use[i] || use[j] || use[k])
+      && Math.max(near[i], near[j], near[k]) - Math.min(near[i], near[j], near[k]) <= cut
+    for (let y = -1; y < H; y++) for (let x = -1; x < W; x++) {
+      const a = inside(y, H) * W + inside(x, W), b = inside(y, H) * W + inside(x + 1, W), c = inside(y + 1, H) * W + inside(x, W), e = inside(y + 1, H) * W + inside(x + 1, W)
+      const at = (y + 1) * SIDE + x + 1, one = whole(a, b, c), two = whole(b, c, e)
+      if (one && two) squares[n++] = at
+      else if (one) halves.push(at, at + 1, at + SIDE)
+      else if (two) halves.push(at + 1, at + SIDE + 1, at + SIDE)
+    }
+    before = { color, near, solid, points, squares: squares.slice(0, n), halves }
+    sheets.unshift(before)
+  }
+  // One may walk half of the way to what stands in the middle.
+  const near = sheets[sheets.length - 1].near, middle = []
+  for (let y = H * .3 | 0; y < H * .7; y += 4) for (let x = W * .35 | 0; x < W * .65; x += 4) middle.push(near[y * W + x])
+  middle.sort((a, b) => b - a)
+  ROOM.front = Math.min(3, .55 / (1 / FAR + (1 - 1 / FAR) * middle[middle.length / 4 | 0]))
+}
+
+// ---- drawing with a graphics card ---------------------------------------------------------------
+function compile() {
+  const make = (kind, text) => {
+    const s = gl.createShader(kind)
+    gl.shaderSource(s, '#version 300 es\nprecision highp float;\n' + text)
+    gl.compileShader(s)
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(s))
+    return s
+  }
+  const p = gl.createProgram()
+  gl.attachShader(p, make(gl.VERTEX_SHADER, `layout(location=0) in vec3 p; layout(location=1) in vec3 t; uniform mat4 view; out vec3 at;
+    void main() { gl_Position = view * vec4(p, 1.0); at = t; }`))
+  gl.attachShader(p, make(gl.FRAGMENT_SHADER, `uniform sampler2D color; in vec3 at; out vec4 o;
+    void main() { if (at.z < 0.02) discard; o = vec4(texture(color, at.xy).rgb, at.z); }`))
+  gl.linkProgram(p)
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(p))
+  return p
+}
+
+let program = null, junk = []
+function card() {
+  // What the world before needed goes first.
+  for (const drop of junk) drop()
+  junk = []
+  if (!program) program = compile()
+  gl.useProgram(program)
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL)
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
+  const view = gl.getUniformLocation(program, 'view')
+  const ready = sheets.map(s => {
+    const t = gl.createTexture()
+    gl.bindTexture(gl.TEXTURE_2D, t)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, s.color)
+    for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR)
+    for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE)
+    const where = new Float32Array(SIDE * (H + 2) * 3)
+    for (let y = -1, o = 0; y <= H; y++) for (let x = -1; x <= W; x++) {
+      const u = inside(x, W), v = inside(y, H)
+      where[o++] = (u + .5) / W; where[o++] = (v + .5) / H; where[o++] = s.solid[v * W + u] / 255
+    }
+    const index = new Uint32Array(s.squares.length * 6 + s.halves.length)
+    let n = 0
+    for (const q of s.squares) { index[n++] = q; index[n++] = q + 1; index[n++] = q + SIDE; index[n++] = q + 1; index[n++] = q + SIDE + 1; index[n++] = q + SIDE }
+    index.set(s.halves, n)
+    const shape = gl.createVertexArray(), buffers = [gl.createBuffer(), gl.createBuffer(), gl.createBuffer()]
+    gl.bindVertexArray(shape)
+    ;[s.points, where].forEach((data, i) => {
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffers[i])
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW)
+      gl.enableVertexAttribArray(i)
+      gl.vertexAttribPointer(i, 3, gl.FLOAT, false, 0, 0)
+    })
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffers[2])
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, index, gl.STATIC_DRAW)
+    junk.push(() => { gl.deleteTexture(t); gl.deleteVertexArray(shape); buffers.forEach(b => gl.deleteBuffer(b)) })
+    return { t, shape, n: index.length }
+  })
+  return () => {
+    const scale = Math.min(2, devicePixelRatio || 1), w = Math.round(innerWidth * scale), h = Math.round(innerHeight * scale)
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
+    gl.viewport(0, 0, w, h)
+    gl.clearColor(...world.ground.map(v => v / 255), 1)
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
+    const { x, y, z, f } = eye(w / h), n = .02, r = 60, m = []
+    for (let c = 0; c < 4; c++) m.push(x[c] * f * h / w, y[c] * f, z[c] * (r + n) / (n - r) + (c === 3 ? 2 * r * n / (n - r) : 0), -z[c])
+    gl.uniformMatrix4fv(view, false, m)
+    for (const s of ready) {
+      gl.bindTexture(gl.TEXTURE_2D, s.t)
+      gl.bindVertexArray(s.shape)
+      gl.drawElements(gl.TRIANGLES, s.n, gl.UNSIGNED_INT, 0)
+    }
+  }
+}
+
+// ---- drawing without one ------------------------------------------------------------------------
+function hand() {
+  const pen = canvas.getContext('2d')
+  let w = 0, h = 0, image, pixels, deep, budget = 1
+  const sx = new Float32Array(SIDE * (H + 2)), sy = new Float32Array(sx.length), sz = new Float32Array(sx.length)
+  const cx = new Int32Array(sx.length), cy = new Int32Array(sx.length)  // the first pixel right of and below a point
+  for (const s of sheets) {
+    // Colors as one number each, and only the points that a square needs.
+    s.packed = new Uint32Array(s.color.buffer)
+    // Blocks of 32 x 32 squares, each with the points it needs and a box around them. A block that is out
+    // of sight costs nothing.
+    const blocks = new Map()
+    for (const q of s.squares) {
+      const x = q % SIDE, y = (q - x) / SIDE, key = (y >> 5) * 1000 + (x >> 5)
+      if (!blocks.has(key)) blocks.set(key, [])
+      blocks.get(key).push(q)
+    }
+    const mark = new Uint32Array(sx.length)
+    let stamp = 0
+    s.blocks = [...blocks.values()].map(list => {
+      stamp++
+      const used = [], box = [1e9, 1e9, 1e9, -1e9, -1e9, -1e9]
+      for (const q of list) for (const i of [q, q + 1, q + SIDE, q + SIDE + 1]) if (mark[i] !== stamp) {
+        mark[i] = stamp
+        used.push(i)
+        for (let k = 0; k < 3; k++) { const v = s.points[i * 3 + k]; if (v < box[k]) box[k] = v; if (v > box[k + 3]) box[k + 3] = v }
+      }
+      return { squares: Uint32Array.from(list), used: Uint32Array.from(used), from: Uint32Array.from(list, q => inside(Math.floor(q / SIDE) - 1, H) * W + inside(q % SIDE - 1, W)), box }
+    })
+  }
+  const ground = 255 << 24 | world.ground[2] << 16 | world.ground[1] << 8 | world.ground[0]
+  return () => {
+    const began = performance.now()
+    const wide = Math.min(innerWidth, 900 * budget), nw = Math.round(wide), nh = Math.round(wide * innerHeight / innerWidth)
+    if (nw !== w || nh !== h) {
+      w = canvas.width = nw; h = canvas.height = nh
+      image = pen.createImageData(w, h); pixels = new Uint32Array(image.data.buffer); deep = new Float32Array(w * h)
+    }
+    pixels.fill(ground); deep.fill(0)
+    const { x, y, z, f } = eye(w / h), k = f * h / 2
+    for (const s of sheets) {
+      const { points: p, packed, solid } = s
+      const xx0 = x[0], xx1 = x[1], xx2 = x[2], xx3 = x[3], yy0 = y[0], yy1 = y[1], yy2 = y[2], yy3 = y[3], zz0 = z[0], zz1 = z[1], zz2 = z[2], zz3 = z[3]
+      const mx = w / 2, my = h / 2
+      for (const { squares, used, from, box } of s.blocks) {
+      if (hidden(box, x, y, z, f, w / h)) continue
+      for (let j = 0, m = used.length; j < m; j++) {
+        const i = used[j], a = p[i * 3], b = p[i * 3 + 1], c = p[i * 3 + 2]
+        const far = -(zz0 * a + zz1 * b + zz2 * c + zz3)
+        if (far < .04) { sz[i] = 0; continue }
+        const q = 1 / far, u = mx + (xx0 * a + xx1 * b + xx2 * c + xx3) * k * q, v = my - (yy0 * a + yy1 * b + yy2 * c + yy3) * k * q
+        sz[i] = q; sx[i] = u; sy[i] = v
+        cx[i] = u < 0 ? 0 : u > w ? w : Math.ceil(u)
+        cy[i] = v < 0 ? 0 : v > h ? h : Math.ceil(v)
+      }
+      for (let j = 0, m = squares.length; j < m; j++) {
+        const i = squares[j], l = i + SIDE
+        const xa = cx[i], xb = cx[l], xc = cx[i + 1], xd = cx[l + 1]
+        const x0 = xa < xb ? xa : xb, x1 = xc > xd ? xc : xd
+        if (x0 >= x1) continue
+        const ya = cy[i], yb = cy[i + 1], yc = cy[l], yd = cy[l + 1]
+        const y0 = ya < yb ? ya : yb, y1 = yc > yd ? yc : yd
+        if (y0 >= y1) continue
+        // The farthest corner counts, or a steep square would cover what stands before it.
+        const qa = sz[i], qb = sz[i + 1], qc = sz[l], qd = sz[l + 1], qe = qa < qb ? qa : qb, qf = qc < qd ? qc : qd, q = qe < qf ? qe : qf
+        if (!q) continue
+        const o = from[j], c = packed[o], a = solid[o]
+        if (x1 - x0 > 2 || y1 - y0 > 2) { big(i, o, x0, x1, y0, y1, packed, a, q); continue }
+        for (let v = y0; v < y1; v++) for (let u = v * w + x0; u < v * w + x1; u++) put(u, c, a, q)
+      }
+      }
+    }
+    pen.putImageData(image, 0, 0)
+    // Slower than 25 pictures per second: draw fewer pixels.
+    const took = performance.now() - began
+    if (took > 45 && budget > .75) budget *= .92
+  }
+  // Whether all corners of a box are beyond the same edge of the window.
+  function hidden(b, x, y, z, f, shape) {
+    let left = 0, right = 0, up = 0, down = 0, behind = 0
+    for (let n = 0; n < 8; n++) {
+      const p = b[n & 1 ? 3 : 0], q = b[n & 2 ? 4 : 1], r = b[n & 4 ? 5 : 2]
+      const far = -(z[0] * p + z[1] * q + z[2] * r + z[3]), u = (x[0] * p + x[1] * q + x[2] * r + x[3]) * f / shape, v = (y[0] * p + y[1] * q + y[2] * r + y[3]) * f
+      if (u < -far) left++
+      if (u > far) right++
+      if (v < -far) down++
+      if (v > far) up++
+      if (far < .04) behind++
+    }
+    return left === 8 || right === 8 || up === 8 || down === 8 || behind === 8
+  }
+  function put(u, c, a, q) {
+    if (deep[u] > q) return
+    if (a > 250) { pixels[u] = c; deep[u] = q; return }
+    if (a < 5) return
+    const old = pixels[u], b = 255 - a
+    pixels[u] = 255 << 24 | ((c >> 16 & 255) * a + (old >> 16 & 255) * b) / 255 << 16 | ((c >> 8 & 255) * a + (old >> 8 & 255) * b) / 255 << 8 | ((c & 255) * a + (old & 255) * b) / 255
+    if (a > 100) deep[u] = q
+  }
+  // Seen from close up one square covers many pixels: mix the colors of its corners.
+  function big(i, o, x0, x1, y0, y1, packed, a, q) {
+    const right = o % W + 1 < W ? 1 : 0, down = o + W < W * H ? W : 0
+    const c = [packed[o], packed[o + right], packed[o + down], packed[o + down + right]]
+    const l = sx[i], t = sy[i], iw = 1 / Math.max(1, sx[i + 1] - l), ih = 1 / Math.max(1, sy[i + SIDE] - t)
+    for (let v = y0; v < y1; v++) for (let u = x0; u < x1; u++) {
+      const s = Math.min(1, Math.max(0, (u - l) * iw)), r = Math.min(1, Math.max(0, (v - t) * ih))
+      const m = [(1 - s) * (1 - r), s * (1 - r), (1 - s) * r, s * r]
+      let R = 0, G = 0, B = 0
+      for (let n = 0; n < 4; n++) { R += (c[n] & 255) * m[n]; G += (c[n] >> 8 & 255) * m[n]; B += (c[n] >> 16 & 255) * m[n] }
+      put(v * w + u, 255 << 24 | B << 16 | G << 8 | R, a, q)
+    }
+  }
+}
+
+// ---- walking ------------------------------------------------------------------------------------
+const me = { x: 0, y: 0, z: 0, yaw: 0, pitch: 0 }, goal = { ...me }
+const ROOM = { x: .26, y: .14, back: .1, front: .75 }
+const held = new Set()
+let idle = true, begun = 0, last = 0, draw = null
+const wake = () => { $('hint').classList.add('gone'); if (idle) { idle = false; Object.assign(goal, me) } }
+const KEYS = { KeyW: [0, 0, 1], ArrowUp: [0, 0, 1], KeyS: [0, 0, -1], ArrowDown: [0, 0, -1], KeyA: [-1, 0, 0], ArrowLeft: [-1, 0, 0], KeyD: [1, 0, 0], ArrowRight: [1, 0, 0], KeyE: [0, 1, 0], KeyQ: [0, -1, 0] }
+addEventListener('keydown', e => { if (draw && e.target.tagName !== 'INPUT' && KEYS[e.code] && !e.ctrlKey && !e.metaKey) { wake(); held.add(e.code); e.preventDefault() } })
+addEventListener('keyup', e => held.delete(e.code))
+addEventListener('blur', () => held.clear())
+const fingers = new Map()
+canvas.addEventListener('pointerdown', e => { if (!draw) return; canvas.focus(); wake(); fingers.set(e.pointerId, [e.clientX, e.clientY]); canvas.setPointerCapture(e.pointerId); canvas.classList.add('held') })
+canvas.addEventListener('pointermove', e => {
+  const old = fingers.get(e.pointerId)
+  if (!old) return
+  const dx = (e.clientX - old[0]) / innerHeight, dy = (e.clientY - old[1]) / innerHeight
+  if (fingers.size > 1) { goal.x += dx * .5; goal.z -= dy * .7 } else { goal.yaw -= dx * .9; goal.pitch -= dy * .9 }
+  fingers.set(e.pointerId, [e.clientX, e.clientY])
+})
+for (const k of ['pointerup', 'pointercancel']) canvas.addEventListener(k, e => { fingers.delete(e.pointerId); if (!fingers.size) canvas.classList.remove('held') })
+canvas.addEventListener('wheel', e => { if (!draw) return; wake(); goal.z -= e.deltaY * .0006; e.preventDefault() }, { passive: false })
+
+const hold = (v, a, b) => Math.min(b, Math.max(a, v))
+function step(now) {
+  const dt = Math.min(.05, (now - last) / 1000)
+  last = now
+  if (idle) {
+    const t = (now - begun) / 1000, k = Math.min(1, t / 4)
+    goal.x = Math.sin(t * .45) * .13 * k
+    goal.y = Math.sin(t * .31) * .035 * k
+    goal.z = (1 - Math.cos(t * .23)) * .13
+    goal.yaw = Math.sin(t * .45) * .07 * k
+    goal.pitch = 0
+  }
+  for (const k of held) {
+    const [x, y, z] = KEYS[k], s = .4 * dt
+    goal.x += (x * Math.cos(goal.yaw) - z * Math.sin(goal.yaw)) * s
+    goal.y += y * s
+    goal.z += (z * Math.cos(goal.yaw) + x * Math.sin(goal.yaw)) * s
+  }
+  goal.x = hold(goal.x, -ROOM.x, ROOM.x); goal.y = hold(goal.y, -ROOM.y, ROOM.y); goal.z = hold(goal.z, -ROOM.back, ROOM.front)
+  // Never look past the edge of what is painted, seen from here, for things at the distance `far`.
+  const far = 2.2, left = far - Math.min(goal.z, far * .7), up = 1 / eye().f, wide = up * innerWidth / innerHeight
+  const free = (edge, shift, view) => Math.atan((edge * far + shift) / left) - Math.atan(view)
+  const between = (v, a, b) => a < b ? hold(v, a, b) : (a + b) / 2
+  goal.yaw = between(goal.yaw, -free(W * LENS / 2, goal.x, wide), free(W * LENS / 2, -goal.x, wide))
+  goal.pitch = between(goal.pitch, -free(H * LENS / 2, -goal.y, up), free(H * LENS / 2, goal.y, up))
+  const ease = 1 - Math.exp(-dt * 7)
+  for (const k in me) me[k] += (goal[k] - me[k]) * ease
+}
+// Rows of the camera: to the right, up and back, each with its share of where it stands.
+function eye(shape = innerWidth / innerHeight) {
+  // The window shows a little less than the picture, so there is some more to every side.
+  const f = 1 / (Math.min((W - 2 * world.more) * LENS / 2 / shape, H * LENS / 2) * .95)
+  const cy = Math.cos(me.yaw), sy = Math.sin(me.yaw), cp = Math.cos(me.pitch), sp = Math.sin(me.pitch)
+  const at = [me.x, me.y, -me.z], row = r => [...r, -(r[0] * at[0] + r[1] * at[1] + r[2] * at[2])]
+  return { x: row([cy, 0, sy]), y: row([sp * sy, cp, -sp * cy]), z: row([-cp * sy, sp, cp * cy]), f }
+}
+// Shows a world. One that only got more sheets does not move whoever is in it.
+async function enter(next, fresh) {
+  await load(next)
+  if (fresh) {
+    for (const k in me) me[k] = goal[k] = 0
+    idle = true
+    begun = last = performance.now()
+  }
+  draw = gl ? card() : hand()
+  draw()
+  canvas.classList.add('on')
+  // For pictures from a fixed place: veduta.look({ x, y, z, yaw, pitch })
+  window.veduta = { draw, look(p) { idle = false; Object.assign(goal, p); goal.z = Math.min(goal.z, ROOM.front); Object.assign(me, goal); draw(); return canvas.toDataURL('image/png') } }
+}
+// Nothing moves, nothing to draw.
+let seen = ''
+const loop = now => {
+  if (draw) {
+    step(now)
+    const view = Object.values(me).map(v => v.toFixed(4)).join() + innerWidth + 'x' + innerHeight
+    if (view !== seen) { seen = view; draw() }
+  }
+  requestAnimationFrame(loop)
+}
+const hint = name => {
+  $('hint').firstChild.textContent = name
+  $('hint').lastChild.textContent = T.keys
+  $('hint').classList.remove('gone')
+}
+
+// ---- making -------------------------------------------------------------------------------------
+const body = document.body.classList
+const IDEAS = ['a cozy cottage in a snowy forest, oil painting', 'a narrow alley in an old japanese town at night, lanterns, rain', 'an abandoned space station overgrown with plants', 'a ship graveyard in the desert, sunset, concept art', 'a library in a giant hollow tree, warm light']
+let job = 0, turn = 0, sentence = '', seed = 0
+const ask = async (path, what) => {
+  let r
+  try { r = await fetch(path, { method: 'POST', body: what instanceof Blob ? what : JSON.stringify(what) }) } catch { throw Error(T.lost) }
+  if (!r.ok) throw Error(await r.text())
+  return r.json()
+}
+const news = text => { $('news').textContent = text; $('news').classList.toggle('gone', !text) }
+const progress = (n, of) => { $('bar').style.width = 100 * n / of + '%'; news(n < T.steps.length && n < of ? T.steps[n] : '') }
+async function make(path, what) {
+  const mine = ++job, start = body.contains('start')
+  body.add('busy')
+  $('hint').classList.add('gone')
+  progress(0, 5)
+  try {
+    const got = await ask(path, what)
+    if (mine !== job) return
+    turn = got.turn
+    const first = $('first')
+    first.src = got.picture
+    await first.decode()
+    first.classList.add('on')
+    canvas.classList.remove('on')
+    draw = null
+    body.remove('start')
+    const of = got.steps + 1
+    progress(1, of)
+    for (let fresh = true, done = false; !done;) {
+      const s = await ask('/step', { turn })
+      if (mine !== job) return
+      done = s.done
+      if (s.world) {
+        await enter(s.world, fresh)
+        if (fresh) hint('')
+        fresh = false
+      }
+      progress(done ? of : s.steps + 1, of)
+    }
+    body.remove('busy')
+    canvas.focus()
+  } catch (e) {
+    if (mine !== job) return
+    body.remove('busy')
+    if (start && !draw) { $('first').classList.remove('on'); body.add('start') }
+    news(e.message)
+  }
+}
+const paint = () => { $('sentence').blur(); make('/draw', { sentence, seed }) }
+const another = () => { seed = 1 + Math.floor(Math.random() * 999999); paint() }
+function studio() {
+  body.add('making', 'start')
+  document.querySelector('h1').textContent = T.ask
+  $('sentence').placeholder = T.field; $('sentence').setAttribute('aria-label', T.field)
+  $('go').textContent = T.go; $('again').textContent = T.again; $('photo').textContent = T.photo; $('save').textContent = T.save; $('note').textContent = T.note
+  for (const i of IDEAS) {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.textContent = i
+    b.onclick = () => { $('sentence').value = sentence = i; another() }
+    $('ideas').append(b)
+  }
+  document.querySelector('form').onsubmit = e => { e.preventDefault(); if ($('sentence').value.trim()) { sentence = $('sentence').value.trim(); another() } else $('sentence').focus() }
+  $('again').onclick = () => { sentence = $('sentence').value.trim() || sentence; if (sentence) another(); else $('sentence').focus() }
+  $('photo').onclick = () => $('file').click()
+  const photo = file => { if (file && !body.contains('busy')) { sentence = $('sentence').value = ''; make('/photo', file) } }
+  $('file').onchange = () => { photo($('file').files[0]); $('file').value = '' }
+  $('save').onclick = async () => {
+    try { news(T.saved + (await ask('/save', { turn })).file.split(/[\\/]/).slice(-2).join('/')); setTimeout(() => news(''), 9000) } catch (e) { news(e.message) }
+  }
+  addEventListener('dragover', e => { e.preventDefault(); body.add('drop') })
+  addEventListener('dragleave', e => { if (!e.relatedTarget) body.remove('drop') })
+  addEventListener('drop', e => { e.preventDefault(); body.remove('drop'); photo(e.dataTransfer.files[0]) })
+  // As long as this stays open, the program knows that somebody is there.
+  new EventSource('/here')
+  $('sentence').focus()
+}
+if (!still) requestAnimationFrame(loop)
+if (WORLD) enter(WORLD, true).then(() => hint(WORLD.name)); else studio()
+</script>
+</html>
+"##
